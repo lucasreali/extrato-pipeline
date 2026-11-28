@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   Controller,
   Get,
   Headers,
@@ -13,9 +14,15 @@ import {
   UseFilters,
 } from '@nestjs/common';
 import { type Request } from 'express';
-import { type Import } from './import';
+import { z } from 'zod';
+import { type Import, type ImportErrorsPage } from './import';
 import { ImportErrorsFilter } from './import-errors.filter';
 import { ImportsService } from './imports.service';
+
+const errorsQuerySchema = z.object({
+  cursor: z.coerce.number().int().nonnegative().default(0),
+  limit: z.coerce.number().int().min(1).max(1_000).default(100),
+});
 
 @Controller('imports')
 @UseFilters(ImportErrorsFilter)
@@ -42,5 +49,21 @@ export class ImportsController {
   @Get(':id')
   async findOne(@Param('id', new ParseUUIDPipe()) id: string): Promise<Import> {
     return this.importsService.getImport(id);
+  }
+
+  /** Relatório de erros por linha, paginado: `?limit=100&cursor=<nextCursor>`. */
+  @Get(':id/errors')
+  async findErrors(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Query() query: Record<string, unknown>,
+  ): Promise<ImportErrorsPage> {
+    const parsed = errorsQuerySchema.safeParse(query);
+    if (!parsed.success) {
+      throw new BadRequestException(z.prettifyError(parsed.error));
+    }
+    return this.importsService.listErrors(id, {
+      afterId: parsed.data.cursor,
+      limit: parsed.data.limit,
+    });
   }
 }

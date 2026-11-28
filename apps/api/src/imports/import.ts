@@ -10,9 +10,31 @@ export interface Import {
   validRows: number;
   invalidRows: number;
   errorMessage: string | null;
+  /** Quantas tentativas de processamento já foram iniciadas. */
+  attempts: number;
   createdAt: Date;
   startedAt: Date | null;
   finishedAt: Date | null;
+}
+
+/** Um problema encontrado em um campo de uma linha do arquivo. */
+export interface ImportRowError {
+  rowNumber: number;
+  field: string;
+  value: string;
+  reason: string;
+}
+
+export interface ImportErrorsPage {
+  items: ImportRowError[];
+  /** Passe em `?cursor=` para a próxima página; `null` quando não há mais. */
+  nextCursor: string | null;
+}
+
+export interface PageRequest {
+  /** Último id visto (exclusivo). */
+  afterId: number;
+  limit: number;
 }
 
 export interface NewImport {

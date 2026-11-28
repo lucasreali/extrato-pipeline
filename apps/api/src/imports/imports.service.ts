@@ -2,7 +2,14 @@ import { randomUUID } from 'node:crypto';
 import { type Readable } from 'node:stream';
 import { Injectable, Logger } from '@nestjs/common';
 import { FileStorage } from '../storage/file-storage';
-import { EmptyUploadError, EventPublishError, type Import, ImportNotFoundError } from './import';
+import {
+  EmptyUploadError,
+  EventPublishError,
+  type Import,
+  type ImportErrorsPage,
+  ImportNotFoundError,
+  type PageRequest,
+} from './import';
 import { ImportRepository } from './ports/import.repository';
 import { ImportEventPublisher } from './ports/import-event.publisher';
 
@@ -55,5 +62,10 @@ export class ImportsService {
       throw new ImportNotFoundError(importId);
     }
     return found;
+  }
+
+  async listErrors(importId: string, page: PageRequest): Promise<ImportErrorsPage> {
+    await this.getImport(importId);
+    return this.repository.findErrors(importId, page);
   }
 }

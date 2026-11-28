@@ -6,8 +6,10 @@ import {
   EmptyUploadError,
   EventPublishError,
   type Import,
+  type ImportErrorsPage,
   ImportNotFoundError,
   type NewImport,
+  type PageRequest,
 } from './import';
 import { ImportsService } from './imports.service';
 import { ImportRepository } from './ports/import.repository';
@@ -47,6 +49,7 @@ class InMemoryImportRepository extends ImportRepository {
       validRows: 0,
       invalidRows: 0,
       errorMessage: null,
+      attempts: 0,
       createdAt: new Date('2024-03-15T10:00:00.000Z'),
       startedAt: null,
       finishedAt: null,
@@ -57,6 +60,13 @@ class InMemoryImportRepository extends ImportRepository {
 
   async findById(importId: string): Promise<Import | null> {
     return this.imports.get(importId) ?? null;
+  }
+
+  readonly errorPages: { importId: string; page: PageRequest }[] = [];
+
+  async findErrors(importId: string, page: PageRequest): Promise<ImportErrorsPage> {
+    this.errorPages.push({ importId, page });
+    return { items: [], nextCursor: null };
   }
 
   async markFailed(importId: string, errorMessage: string): Promise<void> {
@@ -145,5 +155,22 @@ describe('ImportsService', () => {
     await expect(service.getImport('3f2b8c1e-7d4a-4f6b-9c2d-1a2b3c4d5e6f')).rejects.toBeInstanceOf(
       ImportNotFoundError,
     );
+  });
+
+  it('lista os erros de uma importação existente', async () => {
+    const created = await service.createImport(Readable.from(['a\n']), null);
+
+    await service.listErrors(created.id, { afterId: 0, limit: 50 });
+
+    expect(repository.errorPages).toEqual([
+      { importId: created.id, page: { afterId: 0, limit: 50 } },
+    ]);
+  });
+
+  it('não consulta erros de importação inexistente', async () => {
+    await expect(
+      service.listErrors('3f2b8c1e-7d4a-4f6b-9c2d-1a2b3c4d5e6f', { afterId: 0, limit: 50 }),
+    ).rejects.toBeInstanceOf(ImportNotFoundError);
+    expect(repository.errorPages).toHaveLength(0);
   });
 });
