@@ -42,6 +42,10 @@ TX-1,2024-03-15,Mercado,-150.75,BRL,alimentação
 TX-2,2024-03-16,"Hotel, Lisboa",-320.00,EUR,viagem
 ```
 
+Moedas aceitas: `BRL` e as 10 com PTAX publicada pelo Banco Central (`AUD`, `CAD`, `CHF`,
+`DKK`, `EUR`, `GBP`, `JPY`, `NOK`, `SEK`, `USD`). Transações estrangeiras são convertidas
+para reais pela PTAX de venda do dia; em fim de semana e feriado vale a do último dia útil.
+
 ## Desenvolvimento
 
 | Comando                 | O que faz                                                  |
