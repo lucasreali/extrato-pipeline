@@ -65,6 +65,9 @@ services:
     environment:
       <<: *app-env
       COPY_BATCH_SIZE: 10000
+      # Sobrescrevíveis para simular falhas, ex.: PTAX_BASE_URL=http://ptax.invalid
+      PTAX_BASE_URL: ${PTAX_BASE_URL:-https://olinda.bcb.gov.br/olinda/servico/PTAX/versao/v1/odata}
+      IMPORT_RETRY_DELAYS_MS: ${IMPORT_RETRY_DELAYS_MS:-5000,30000,120000}
     volumes:
       - uploads:/data/uploads
     depends_on:
