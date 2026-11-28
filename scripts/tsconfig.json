@@ -1,0 +1,11 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    // Scripts rodam direto no Node 24 (type stripping), importando arquivos .mts.
+    "allowImportingTsExtensions": true,
+    "erasableSyntaxOnly": true,
+    "paths": { "@extrato/*": ["../packages/*/src"] }
+  },
+  "include": ["."]
+}

@@ -22,7 +22,10 @@ export default defineConfig({
     projects: [
       {
         extends: true,
-        test: { name: 'unit', include: ['{apps,packages}/*/src/**/*.spec.ts'] },
+        test: {
+          name: 'unit',
+          include: ['{apps,packages}/*/src/**/*.spec.ts', 'scripts/**/*.spec.ts'],
+        },
       },
       {
         extends: true,
