@@ -9,6 +9,9 @@ import { ImportsController } from './imports.controller';
 import { ImportsService } from './imports.service';
 import { ImportRepository } from './ports/import.repository';
 import { ImportEventPublisher } from './ports/import-event.publisher';
+import { PgReportRepository } from './reports/adapters/pg-report.repository';
+import { ReportRepository } from './reports/ports/report.repository';
+import { ReportsService } from './reports/reports.service';
 
 @Module({})
 // biome-ignore lint/complexity/noStaticOnlyClass: padrão de módulo dinâmico do NestJS
@@ -34,6 +37,8 @@ export class ImportsModule {
       controllers: [ImportsController],
       providers: [
         ImportsService,
+        ReportsService,
+        { provide: ReportRepository, useClass: PgReportRepository },
         { provide: FileStorage, useClass: LocalFileStorage },
         { provide: ImportRepository, useClass: DrizzleImportRepository },
         { provide: ImportEventPublisher, useClass: RmqImportEventPublisher },

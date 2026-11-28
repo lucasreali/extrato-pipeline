@@ -5,19 +5,23 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Logger,
   Param,
   ParseUUIDPipe,
   Post,
   Query,
   Req,
+  Res,
   UnsupportedMediaTypeException,
   UseFilters,
 } from '@nestjs/common';
-import { type Request } from 'express';
+import { type Request, type Response } from 'express';
 import { z } from 'zod';
 import { type Import, type ImportErrorsPage } from './import';
 import { ImportErrorsFilter } from './import-errors.filter';
 import { ImportsService } from './imports.service';
+import { type ImportReport } from './reports/import-report';
+import { ReportsService } from './reports/reports.service';
 
 const errorsQuerySchema = z.object({
   cursor: z.coerce.number().int().nonnegative().default(0),
@@ -27,7 +31,12 @@ const errorsQuerySchema = z.object({
 @Controller('imports')
 @UseFilters(ImportErrorsFilter)
 export class ImportsController {
-  constructor(private readonly importsService: ImportsService) {}
+  private readonly logger = new Logger(ImportsController.name);
+
+  constructor(
+    private readonly importsService: ImportsService,
+    private readonly reportsService: ReportsService,
+  ) {}
 
   /**
    * Upload como corpo bruto `text/csv` (sem multipart): o próprio request é o stream
@@ -65,5 +74,34 @@ export class ImportsController {
       afterId: parsed.data.cursor,
       limit: parsed.data.limit,
     });
+  }
+
+  /** Totais consolidados em reais, por mês, categoria e moeda. */
+  @Get(':id/report')
+  async report(@Param('id', new ParseUUIDPipe()) id: string): Promise<ImportReport> {
+    return this.reportsService.getSummary(id);
+  }
+
+  /**
+   * Relatório detalhado (mês × categoria × moeda) em CSV, direto do Postgres para o
+   * cliente via `COPY ... TO STDOUT`: nada é montado em memória na api.
+   */
+  @Get(':id/report.csv')
+  async reportCsv(
+    @Param('id', new ParseUUIDPipe()) id: string,
+    @Res() response: Response,
+  ): Promise<void> {
+    await this.reportsService.ensureReady(id);
+
+    response.status(200);
+    response.setHeader('content-type', 'text/csv; charset=utf-8');
+    response.setHeader('content-disposition', `attachment; filename="relatorio-${id}.csv"`);
+    try {
+      await this.reportsService.streamCsv(id, response);
+    } catch (error) {
+      // Os cabeçalhos já foram enviados: só resta interromper a resposta.
+      this.logger.error(`Falha ao exportar o relatório ${id}: ${String(error)}`);
+      response.destroy(error instanceof Error ? error : undefined);
+    }
   }
 }
