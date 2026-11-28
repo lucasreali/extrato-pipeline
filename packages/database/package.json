@@ -1,0 +1,27 @@
+{
+  "name": "@extrato/database",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Schema Drizzle, migrações e conexão PostgreSQL compartilhados",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist",
+    "drizzle"
+  ],
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "db:generate": "drizzle-kit generate",
+    "db:migrate": "node dist/migrate.cli.js"
+  },
+  "dependencies": {
+    "@extrato/domain": "workspace:*",
+    "drizzle-orm": "^0.45.4",
+    "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/pg": "^8.23.1",
+    "drizzle-kit": "^0.31.11"
+  }
+}

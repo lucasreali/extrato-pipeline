@@ -1,0 +1,18 @@
+{
+  "name": "@extrato/domain",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Regras de domínio do Extrato Pipeline, sem dependência de framework",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -b tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  }
+}

@@ -1,0 +1,14 @@
+packages:
+  - apps/*
+  - packages/*
+
+# Copia (em vez de linkar) pacotes do workspace no `pnpm deploy`, usado no Dockerfile.
+injectWorkspacePackages: true
+
+# pnpm bloqueia scripts de instalação por padrão; liberamos só o necessário.
+allowBuilds:
+  esbuild: true # drizzle-kit usa para ler o schema em TypeScript
+  # Opcionais do Testcontainers (SSH nativo e checagem de versão), não usados:
+  cpu-features: false
+  ssh2: false
+  protobufjs: false
