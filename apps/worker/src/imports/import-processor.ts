@@ -8,6 +8,7 @@ import {
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { parse } from 'csv-parse';
 import { WORKER_CONFIG, type WorkerConfig } from '../config/worker.config';
+import { BrlConverter } from '../exchange/brl-converter';
 import { type ImportCounters, type ImportedTransaction } from './imported-transaction';
 import { ImportFileReader } from './ports/import-file.reader';
 import { ImportStatusRepository } from './ports/import-status.repository';
@@ -20,7 +21,7 @@ export type ImportOutcome =
 
 /**
  * Processa um arquivo de importação de ponta a ponta, em stream:
- * arquivo -> csv-parse -> validação -> lotes -> COPY.
+ * arquivo -> csv-parse -> validação -> lotes -> conversão PTAX -> COPY.
  *
  * A memória fica limitada a um lote (`COPY_BATCH_SIZE`), qualquer que seja o tamanho
  * do arquivo: o `for await` só pede a próxima linha depois que o lote anterior foi
@@ -35,6 +36,7 @@ export class ImportProcessor {
     private readonly statusRepository: ImportStatusRepository,
     private readonly batchWriter: TransactionBatchWriter,
     private readonly fileReader: ImportFileReader,
+    private readonly converter: BrlConverter,
     @Inject(WORKER_CONFIG) config: Pick<WorkerConfig, 'COPY_BATCH_SIZE'>,
   ) {
     this.batchSize = config.COPY_BATCH_SIZE;
@@ -83,7 +85,6 @@ export class ImportProcessor {
         continue;
       }
 
-      counters.validRows++;
       batch.push({ rowNumber: counters.totalRows, ...result.transaction });
 
       if (batch.length >= this.batchSize) {
@@ -103,7 +104,12 @@ export class ImportProcessor {
     if (batch.length === 0) {
       return;
     }
-    await this.batchWriter.write(importId, batch);
+    // A conversão é por lote: uma consulta de cotações resolve milhares de linhas.
+    const { converted, withoutRate } = await this.converter.convert(batch);
+    await this.batchWriter.write(importId, converted);
+
+    counters.validRows += converted.length;
+    counters.invalidRows += withoutRate.length;
     await this.statusRepository.updateProgress(importId, counters);
   }
 }

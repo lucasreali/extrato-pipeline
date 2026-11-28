@@ -4,7 +4,7 @@ import { PG_POOL } from '@extrato/database';
 import { Inject, Injectable } from '@nestjs/common';
 import { Pool } from 'pg';
 import { from as copyFrom } from 'pg-copy-streams';
-import { type ImportedTransaction } from '../imported-transaction';
+import { type ConvertedTransaction } from '../imported-transaction';
 import { TransactionBatchWriter } from '../ports/transaction-batch.writer';
 import { COPY_TRANSACTIONS_SQL, toCopyCsvLine } from './copy-csv';
 
@@ -21,7 +21,7 @@ export class PgCopyTransactionWriter extends TransactionBatchWriter {
     super();
   }
 
-  async write(importId: string, transactions: readonly ImportedTransaction[]): Promise<void> {
+  async write(importId: string, transactions: readonly ConvertedTransaction[]): Promise<void> {
     if (transactions.length === 0) {
       return;
     }
@@ -44,7 +44,7 @@ export class PgCopyTransactionWriter extends TransactionBatchWriter {
 
 function* toChunks(
   importId: string,
-  transactions: readonly ImportedTransaction[],
+  transactions: readonly ConvertedTransaction[],
 ): Generator<string> {
   for (let start = 0; start < transactions.length; start += LINES_PER_CHUNK) {
     const lines = transactions

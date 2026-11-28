@@ -1,8 +1,10 @@
 import { type ImportRequestedEvent } from '@extrato/domain';
 import { describe, expect, it } from 'vitest';
+import { BrlConverter } from '../exchange/brl-converter';
 import { ImportProcessor } from './import-processor';
 import { type ImportFileReader } from './ports/import-file.reader';
 import {
+  FixedRateProvider,
   InMemoryImportStatusRepository,
   MissingFileReader,
   RecordingBatchWriter,
@@ -21,12 +23,21 @@ function csv(...rows: string[]): string {
   return `${[HEADER, ...rows].join('\n')}\n`;
 }
 
-function setup(options: { reader: ImportFileReader; batchSize?: number; failOnBatch?: number }) {
+function setup(options: {
+  reader: ImportFileReader;
+  batchSize?: number;
+  failOnBatch?: number;
+  rates?: FixedRateProvider;
+}) {
   const statusRepository = new InMemoryImportStatusRepository();
   const batchWriter = new RecordingBatchWriter(options.failOnBatch);
-  const processor = new ImportProcessor(statusRepository, batchWriter, options.reader, {
-    COPY_BATCH_SIZE: options.batchSize ?? 100,
-  });
+  const processor = new ImportProcessor(
+    statusRepository,
+    batchWriter,
+    options.reader,
+    new BrlConverter(options.rates ?? new FixedRateProvider()),
+    { COPY_BATCH_SIZE: options.batchSize ?? 100 },
+  );
   return { processor, statusRepository, batchWriter };
 }
 
@@ -47,7 +58,13 @@ describe('ImportProcessor', () => {
     expect(outcome).toEqual({ status: 'completed', totalRows: 3, validRows: 2, invalidRows: 1 });
     expect(batchWriter.batches.flat()).toEqual([
       expect.objectContaining({ rowNumber: 1, externalId: 'TX-1', amountCents: -15075 }),
-      expect.objectContaining({ rowNumber: 3, description: 'Loja, com vírgula', category: null }),
+      expect.objectContaining({
+        rowNumber: 3,
+        description: 'Loja, com vírgula',
+        category: null,
+        amountBrlCents: 49_950,
+        ptaxRate: '5.00000000',
+      }),
     ]);
     expect(statusRepository.events.at(-1)).toEqual({
       type: 'completed',
@@ -122,6 +139,43 @@ describe('ImportProcessor', () => {
     expect(statusRepository.events.at(-1)?.type).toBe('failed');
   });
 
+  it('grava BRL sem conversão e converte moeda estrangeira pela PTAX', async () => {
+    const { processor, batchWriter } = setup({
+      reader: new StringFileReader(
+        csv('TX-1,2024-03-01,Mercado,-10.00,BRL,', 'TX-2,2024-03-01,Hotel,-100.00,EUR,'),
+      ),
+      rates: new FixedRateProvider({ EUR: '5.45370000' }),
+    });
+
+    await processor.process(event);
+
+    expect(batchWriter.batches.flat()).toEqual([
+      expect.objectContaining({ amountBrlCents: -1_000, ptaxRate: null, ptaxQuotedOn: null }),
+      expect.objectContaining({
+        amountBrlCents: -54_537,
+        ptaxRate: '5.45370000',
+        ptaxQuotedOn: '2024-03-01',
+      }),
+    ]);
+  });
+
+  it('conta como inválida a transação estrangeira sem PTAX (ex.: data de hoje)', async () => {
+    const { processor, batchWriter } = setup({
+      reader: new StringFileReader(
+        csv('TX-1,2024-03-01,Ok,1.00,USD,', 'TX-2,2024-03-20,Sem cotação ainda,1.00,USD,'),
+      ),
+      rates: new FixedRateProvider({ USD: '5.00000000' }, '2024-03-19'),
+    });
+
+    await expect(processor.process(event)).resolves.toEqual({
+      status: 'completed',
+      totalRows: 2,
+      validRows: 1,
+      invalidRows: 1,
+    });
+    expect(batchWriter.batches.flat()).toHaveLength(1);
+  });
+
   it('marca como falha quando o arquivo não pode ser lido', async () => {
     const { processor } = setup({ reader: new MissingFileReader() });
 
@@ -138,6 +192,7 @@ describe('ImportProcessor', () => {
       statusRepository,
       batchWriter,
       new StringFileReader(csv('TX-1,2024-03-01,Ok,1.00,BRL,')),
+      new BrlConverter(new FixedRateProvider()),
       { COPY_BATCH_SIZE: 10 },
     );
 

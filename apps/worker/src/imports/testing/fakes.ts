@@ -1,5 +1,8 @@
 import { Readable } from 'node:stream';
-import { type ImportCounters, type ImportedTransaction } from '../imported-transaction';
+import { type ApplicableRate } from '@extrato/domain';
+import { ExchangeRateProvider, rateKeyOf } from '../../exchange/ports/exchange-rate.provider';
+import { type RateKey } from '../../exchange/ports/ptax-rate.repository';
+import { type ConvertedTransaction, type ImportCounters } from '../imported-transaction';
 import { ImportFileReader } from '../ports/import-file.reader';
 import { ImportStatusRepository } from '../ports/import-status.repository';
 import { TransactionBatchWriter } from '../ports/transaction-batch.writer';
@@ -44,13 +47,13 @@ export class InMemoryImportStatusRepository extends ImportStatusRepository {
 }
 
 export class RecordingBatchWriter extends TransactionBatchWriter {
-  readonly batches: ImportedTransaction[][] = [];
+  readonly batches: ConvertedTransaction[][] = [];
 
   constructor(private readonly failOnBatch?: number) {
     super();
   }
 
-  async write(_importId: string, transactions: readonly ImportedTransaction[]): Promise<void> {
+  async write(_importId: string, transactions: readonly ConvertedTransaction[]): Promise<void> {
     if (this.failOnBatch === this.batches.length + 1) {
       throw new Error('conexão perdida');
     }
@@ -77,5 +80,31 @@ export class MissingFileReader extends ImportFileReader {
         this.destroy(new Error('ENOENT: arquivo não encontrado'));
       },
     });
+  }
+}
+
+/** Cotação fixa por moeda, em qualquer data até `lastClosedDay`. */
+export class FixedRateProvider extends ExchangeRateProvider {
+  constructor(
+    private readonly sellRates: Record<string, string> = { USD: '5.00000000' },
+    private readonly lastClosedDay = '2099-12-31',
+  ) {
+    super();
+  }
+
+  async getApplicableRates(keys: readonly RateKey[]): Promise<Map<string, ApplicableRate>> {
+    const result = new Map<string, ApplicableRate>();
+    for (const key of keys) {
+      const sellRate = this.sellRates[key.currency];
+      if (sellRate && key.referenceDate <= this.lastClosedDay) {
+        result.set(rateKeyOf(key), {
+          ...key,
+          quotedOn: key.referenceDate,
+          buyRate: sellRate,
+          sellRate,
+        });
+      }
+    }
+    return result;
   }
 }

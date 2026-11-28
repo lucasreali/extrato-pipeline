@@ -7,6 +7,12 @@ const workerConfigSchema = z.object({
   UPLOAD_DIR: z.string().min(1).default('/data/uploads'),
   /** Linhas por COPY. Limita a memória do worker, independente do tamanho do arquivo. */
   COPY_BATCH_SIZE: z.coerce.number().int().positive().default(10_000),
+  PTAX_BASE_URL: z.url().default('https://olinda.bcb.gov.br/olinda/servico/PTAX/versao/v1/odata'),
+  /** Timeout de cada tentativa: a API do BC às vezes demora; sem limite, o worker trava. */
+  PTAX_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  PTAX_MAX_ATTEMPTS: z.coerce.number().int().positive().default(4),
+  PTAX_RETRY_BASE_DELAY_MS: z.coerce.number().int().positive().default(500),
+  PTAX_WINDOW_DAYS: z.coerce.number().int().positive().default(120),
 });
 
 export type WorkerConfig = z.infer<typeof workerConfigSchema>;

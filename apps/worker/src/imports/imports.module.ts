@@ -1,4 +1,5 @@
 import { Module } from '@nestjs/common';
+import { ExchangeModule } from '../exchange/exchange.module';
 import { DrizzleImportStatusRepository } from './adapters/drizzle-import-status.repository';
 import { LocalImportFileReader } from './adapters/local-import-file.reader';
 import { PgCopyTransactionWriter } from './adapters/pg-copy-transaction.writer';
@@ -9,6 +10,7 @@ import { ImportStatusRepository } from './ports/import-status.repository';
 import { TransactionBatchWriter } from './ports/transaction-batch.writer';
 
 @Module({
+  imports: [ExchangeModule],
   controllers: [ImportRequestedConsumer],
   providers: [
     ImportProcessor,
