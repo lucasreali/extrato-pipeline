@@ -2,62 +2,102 @@ import { Readable } from 'node:stream';
 import { type ApplicableRate } from '@extrato/domain';
 import { ExchangeRateProvider, rateKeyOf } from '../../exchange/ports/exchange-rate.provider';
 import { type RateKey } from '../../exchange/ports/ptax-rate.repository';
-import { type ConvertedTransaction, type ImportCounters } from '../imported-transaction';
+import {
+  type ConvertedTransaction,
+  type ImportBatch,
+  type ImportClaim,
+  type ImportCounters,
+  type RowError,
+} from '../imported-transaction';
+import { ImportBatchWriter } from '../ports/import-batch.writer';
 import { ImportFileReader } from '../ports/import-file.reader';
 import { ImportStatusRepository } from '../ports/import-status.repository';
-import { TransactionBatchWriter } from '../ports/transaction-batch.writer';
+import { ProcessingSupersededError } from '../processing-superseded.error';
 
-type StatusEvent =
-  | { type: 'processing' }
-  | { type: 'progress'; counters: ImportCounters }
-  | { type: 'completed'; counters: ImportCounters }
-  | { type: 'failed'; errorMessage: string; counters: ImportCounters };
+type Status = 'pending' | 'processing' | 'retrying' | 'completed' | 'failed';
+
+const ZERO: ImportCounters = { totalRows: 0, validRows: 0, invalidRows: 0 };
+
+/**
+ * Estado de uma importação em memória, compartilhado pelo repositório e pelo writer
+ * como no banco real: o checkpoint gravado pelo writer é o que o próximo claim lê.
+ */
+export class InMemoryImportState {
+  status: Status = 'pending';
+  token: string | null = null;
+  attempts = 0;
+  checkpoint: ImportCounters = { ...ZERO };
+  errorMessage: string | null = null;
+  readonly transactions: ConvertedTransaction[] = [];
+  readonly errors: RowError[] = [];
+  readonly batches: ImportBatch[] = [];
+}
 
 export class InMemoryImportStatusRepository extends ImportStatusRepository {
-  readonly events: StatusEvent[] = [];
-
-  constructor(private pending = true) {
+  constructor(private readonly state: InMemoryImportState) {
     super();
   }
 
-  async markProcessing(): Promise<boolean> {
-    if (!this.pending) {
-      return false;
+  async claim(importId: string): Promise<ImportClaim | null> {
+    if (this.state.status === 'completed' || this.state.status === 'failed') {
+      return null;
     }
-    this.pending = false;
-    this.events.push({ type: 'processing' });
-    return true;
+    this.state.attempts++;
+    this.state.status = 'processing';
+    this.state.token = `token-${this.state.attempts}`;
+    return {
+      importId,
+      token: this.state.token,
+      attempt: this.state.attempts,
+      checkpoint: { ...this.state.checkpoint },
+    };
   }
 
-  async updateProgress(_importId: string, counters: ImportCounters): Promise<void> {
-    this.events.push({ type: 'progress', counters: { ...counters } });
+  async markCompleted(claim: ImportClaim, counters: ImportCounters): Promise<void> {
+    if (this.owns(claim)) {
+      Object.assign(this.state, { status: 'completed', checkpoint: { ...counters }, token: null });
+    }
   }
 
-  async markCompleted(_importId: string, counters: ImportCounters): Promise<void> {
-    this.events.push({ type: 'completed', counters: { ...counters } });
+  async markRetrying(claim: ImportClaim, errorMessage: string): Promise<void> {
+    if (this.owns(claim)) {
+      Object.assign(this.state, { status: 'retrying', errorMessage });
+    }
   }
 
-  async markFailed(
-    _importId: string,
-    errorMessage: string,
-    counters: ImportCounters,
-  ): Promise<void> {
-    this.events.push({ type: 'failed', errorMessage, counters: { ...counters } });
+  async markFailed(claim: ImportClaim, errorMessage: string): Promise<void> {
+    if (this.owns(claim)) {
+      Object.assign(this.state, { status: 'failed', errorMessage, token: null });
+    }
+  }
+
+  private owns(claim: ImportClaim): boolean {
+    return this.state.token === claim.token;
   }
 }
 
-export class RecordingBatchWriter extends TransactionBatchWriter {
-  readonly batches: ConvertedTransaction[][] = [];
+export class InMemoryBatchWriter extends ImportBatchWriter {
+  /** Falha (sem gravar nada, como um rollback) quando o número do lote estiver aqui. */
+  readonly failOnBatches = new Set<number>();
+  failure: () => Error = () => new Error('conexão perdida');
+  private attemptedBatches = 0;
 
-  constructor(private readonly failOnBatch?: number) {
+  constructor(private readonly state: InMemoryImportState) {
     super();
   }
 
-  async write(_importId: string, transactions: readonly ConvertedTransaction[]): Promise<void> {
-    if (this.failOnBatch === this.batches.length + 1) {
-      throw new Error('conexão perdida');
+  async write(claim: ImportClaim, batch: ImportBatch): Promise<void> {
+    this.attemptedBatches++;
+    if (this.failOnBatches.has(this.attemptedBatches)) {
+      throw this.failure();
     }
-    this.batches.push([...transactions]);
+    if (this.state.token !== claim.token) {
+      throw new ProcessingSupersededError(claim.importId);
+    }
+    this.state.batches.push(batch);
+    this.state.transactions.push(...batch.transactions);
+    this.state.errors.push(...batch.errors);
+    this.state.checkpoint = { ...batch.counters };
   }
 }
 
@@ -77,7 +117,9 @@ export class MissingFileReader extends ImportFileReader {
   open(): Readable {
     return new Readable({
       read() {
-        this.destroy(new Error('ENOENT: arquivo não encontrado'));
+        this.destroy(
+          Object.assign(new Error('ENOENT: arquivo não encontrado'), { code: 'ENOENT' }),
+        );
       },
     });
   }

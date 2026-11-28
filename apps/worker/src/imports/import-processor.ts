@@ -7,21 +7,37 @@ import {
 } from '@extrato/domain';
 import { Inject, Injectable, Logger } from '@nestjs/common';
 import { parse } from 'csv-parse';
+import { isTransientError } from '../common/transient-error';
 import { WORKER_CONFIG, type WorkerConfig } from '../config/worker.config';
 import { BrlConverter } from '../exchange/brl-converter';
-import { type ImportCounters, type ImportedTransaction } from './imported-transaction';
+import {
+  type ImportClaim,
+  type ImportCounters,
+  type ImportedTransaction,
+  type RowError,
+} from './imported-transaction';
+import { ImportBatchWriter } from './ports/import-batch.writer';
 import { ImportFileReader } from './ports/import-file.reader';
 import { ImportStatusRepository } from './ports/import-status.repository';
-import { TransactionBatchWriter } from './ports/transaction-batch.writer';
+import { ProcessingSupersededError } from './processing-superseded.error';
 
 export type ImportOutcome =
   | ({ status: 'completed' } & ImportCounters)
-  | ({ status: 'failed'; errorMessage: string } & ImportCounters)
-  | { status: 'skipped' };
+  /** `retryable`: falha transitória que esgotou as tentativas (candidata à DLQ). */
+  | { status: 'failed'; errorMessage: string; retryable: boolean }
+  /** Falha transitória com tentativas restantes: o chamador agenda a retentativa. */
+  | { status: 'retry'; errorMessage: string }
+  /** Importação já terminada (evento reentregue) ou assumida por outra tentativa. */
+  | { status: 'skipped'; reason: 'already-finished' | 'superseded' };
+
+export interface ProcessOptions {
+  /** Última tentativa: uma falha transitória vira falha definitiva. */
+  isLastAttempt: boolean;
+}
 
 /**
  * Processa um arquivo de importação de ponta a ponta, em stream:
- * arquivo -> csv-parse -> validação -> lotes -> conversão PTAX -> COPY.
+ * arquivo -> csv-parse -> validação -> lotes -> conversão PTAX -> COPY + checkpoint.
  *
  * A memória fica limitada a um lote (`COPY_BATCH_SIZE`), qualquer que seja o tamanho
  * do arquivo: o `for await` só pede a próxima linha depois que o lote anterior foi
@@ -34,7 +50,7 @@ export class ImportProcessor {
 
   constructor(
     private readonly statusRepository: ImportStatusRepository,
-    private readonly batchWriter: TransactionBatchWriter,
+    private readonly batchWriter: ImportBatchWriter,
     private readonly fileReader: ImportFileReader,
     private readonly converter: BrlConverter,
     @Inject(WORKER_CONFIG) config: Pick<WorkerConfig, 'COPY_BATCH_SIZE'>,
@@ -42,75 +58,127 @@ export class ImportProcessor {
     this.batchSize = config.COPY_BATCH_SIZE;
   }
 
-  async process(event: ImportRequestedEvent): Promise<ImportOutcome> {
-    const { importId } = event;
-
-    const started = await this.statusRepository.markProcessing(importId);
-    if (!started) {
-      this.logger.warn(`Importação ${importId} não está pendente; evento ignorado.`);
-      return { status: 'skipped' };
+  async process(event: ImportRequestedEvent, options: ProcessOptions): Promise<ImportOutcome> {
+    const claim = await this.statusRepository.claim(event.importId);
+    if (!claim) {
+      this.logger.warn(`Importação ${event.importId} já terminou; evento ignorado.`);
+      return { status: 'skipped', reason: 'already-finished' };
+    }
+    if (claim.checkpoint.totalRows > 0) {
+      this.logger.log(
+        `Importação ${claim.importId}: tentativa ${claim.attempt} retoma após a linha ${claim.checkpoint.totalRows}`,
+      );
     }
 
-    const counters: ImportCounters = { totalRows: 0, validRows: 0, invalidRows: 0 };
+    const counters: ImportCounters = { ...claim.checkpoint };
     try {
       await pipeline(
         this.fileReader.open(event.storageKey),
         createCsvParser(),
         async (rows: AsyncIterable<RawTransactionRow>) => {
-          await this.importRows(importId, rows, counters);
+          await this.importRows(claim, rows, counters);
         },
       );
-      await this.statusRepository.markCompleted(importId, counters);
+      await this.statusRepository.markCompleted(claim, counters);
       return { status: 'completed', ...counters };
     } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      this.logger.error(`Importação ${importId} falhou: ${errorMessage}`);
-      await this.statusRepository.markFailed(importId, errorMessage, counters);
-      return { status: 'failed', errorMessage, ...counters };
+      return this.handleFailure(claim, error, options);
     }
+  }
+
+  private async handleFailure(
+    claim: ImportClaim,
+    error: unknown,
+    options: ProcessOptions,
+  ): Promise<ImportOutcome> {
+    if (error instanceof ProcessingSupersededError) {
+      this.logger.warn(error.message);
+      return { status: 'skipped', reason: 'superseded' };
+    }
+
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const retryable = isTransientError(error);
+
+    if (retryable && !options.isLastAttempt) {
+      this.logger.warn(
+        `Importação ${claim.importId} (tentativa ${claim.attempt}): ${errorMessage}`,
+      );
+      await this.statusRepository.markRetrying(claim, errorMessage);
+      return { status: 'retry', errorMessage };
+    }
+
+    this.logger.error(`Importação ${claim.importId} falhou: ${errorMessage}`);
+    await this.statusRepository.markFailed(claim, errorMessage);
+    return { status: 'failed', errorMessage, retryable };
   }
 
   private async importRows(
-    importId: string,
+    claim: ImportClaim,
     rows: AsyncIterable<RawTransactionRow>,
     counters: ImportCounters,
   ): Promise<void> {
-    let batch: ImportedTransaction[] = [];
+    const alreadyImported = claim.checkpoint.totalRows;
+    let rowNumber = 0;
+    let pending: ImportedTransaction[] = [];
+    let errors: RowError[] = [];
 
     for await (const row of rows) {
-      counters.totalRows++;
-      const result = validateTransactionRow(row);
-      if (!result.valid) {
-        counters.invalidRows++;
+      rowNumber++;
+      // Retomada: linhas até o checkpoint já foram gravadas por uma tentativa anterior.
+      if (rowNumber <= alreadyImported) {
         continue;
       }
+      counters.totalRows = rowNumber;
 
-      batch.push({ rowNumber: counters.totalRows, ...result.transaction });
+      const result = validateTransactionRow(row);
+      if (result.valid) {
+        pending.push({ rowNumber, ...result.transaction });
+      } else {
+        counters.invalidRows++;
+        for (const fieldError of result.errors) {
+          errors.push({ rowNumber, ...fieldError });
+        }
+      }
 
-      if (batch.length >= this.batchSize) {
-        await this.flush(importId, batch, counters);
-        batch = [];
+      // Erros também contam para o tamanho do lote: um arquivo todo inválido não
+      // pode acumular milhões de erros em memória.
+      if (pending.length + errors.length >= this.batchSize) {
+        await this.flush(claim, pending, errors, counters);
+        pending = [];
+        errors = [];
       }
     }
 
-    await this.flush(importId, batch, counters);
+    await this.flush(claim, pending, errors, counters);
   }
 
   private async flush(
-    importId: string,
-    batch: readonly ImportedTransaction[],
+    claim: ImportClaim,
+    pending: readonly ImportedTransaction[],
+    errors: RowError[],
     counters: ImportCounters,
   ): Promise<void> {
-    if (batch.length === 0) {
+    if (pending.length === 0 && errors.length === 0) {
       return;
     }
     // A conversão é por lote: uma consulta de cotações resolve milhares de linhas.
-    const { converted, withoutRate } = await this.converter.convert(batch);
-    await this.batchWriter.write(importId, converted);
-
+    const { converted, withoutRate } = await this.converter.convert(pending);
+    for (const transaction of withoutRate) {
+      counters.invalidRows++;
+      errors.push({
+        rowNumber: transaction.rowNumber,
+        field: 'currency',
+        value: transaction.currency,
+        reason: `cotação PTAX indisponível para ${transaction.occurredOn}`,
+      });
+    }
     counters.validRows += converted.length;
-    counters.invalidRows += withoutRate.length;
-    await this.statusRepository.updateProgress(importId, counters);
+
+    await this.batchWriter.write(claim, {
+      transactions: converted,
+      errors,
+      counters: { ...counters },
+    });
   }
 }
 

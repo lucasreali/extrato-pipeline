@@ -1,13 +1,15 @@
 import { type ImportRequestedEvent } from '@extrato/domain';
 import { describe, expect, it } from 'vitest';
 import { BrlConverter } from '../exchange/brl-converter';
+import { PtaxUnavailableError } from '../exchange/ports/ptax-quote.source';
 import { ImportProcessor } from './import-processor';
 import { type ImportFileReader } from './ports/import-file.reader';
 import {
   FixedRateProvider,
+  InMemoryBatchWriter,
+  InMemoryImportState,
   InMemoryImportStatusRepository,
   MissingFileReader,
-  RecordingBatchWriter,
   StringFileReader,
 } from './testing/fakes';
 
@@ -17,72 +19,88 @@ const event: ImportRequestedEvent = {
   requestedAt: '2024-03-15T10:00:00.000Z',
 };
 
+const FIRST_ATTEMPT = { isLastAttempt: false };
+const LAST_ATTEMPT = { isLastAttempt: true };
 const HEADER = 'external_id,date,description,amount,currency,category';
 
 function csv(...rows: string[]): string {
   return `${[HEADER, ...rows].join('\n')}\n`;
 }
 
+function brlRows(count: number): string[] {
+  return Array.from({ length: count }, (_, i) => `TX-${i + 1},2024-03-01,Item ${i + 1},1.00,BRL,`);
+}
+
 function setup(options: {
   reader: ImportFileReader;
   batchSize?: number;
-  failOnBatch?: number;
   rates?: FixedRateProvider;
 }) {
-  const statusRepository = new InMemoryImportStatusRepository();
-  const batchWriter = new RecordingBatchWriter(options.failOnBatch);
+  const state = new InMemoryImportState();
+  const writer = new InMemoryBatchWriter(state);
   const processor = new ImportProcessor(
-    statusRepository,
-    batchWriter,
+    new InMemoryImportStatusRepository(state),
+    writer,
     options.reader,
     new BrlConverter(options.rates ?? new FixedRateProvider()),
     { COPY_BATCH_SIZE: options.batchSize ?? 100 },
   );
-  return { processor, statusRepository, batchWriter };
+  return { processor, state, writer };
 }
 
 describe('ImportProcessor', () => {
-  it('grava as linhas válidas e conta as inválidas', async () => {
-    const { processor, batchWriter, statusRepository } = setup({
+  it('grava as linhas válidas e registra um erro por campo inválido', async () => {
+    const { processor, state } = setup({
       reader: new StringFileReader(
         csv(
           'TX-1,2024-03-01,Mercado,-150.75,BRL,alimentação',
-          'TX-2,2024-02-30,Data inválida,10.00,BRL,',
+          'TX-2,2024-02-30,Data inválida,abc,BRL,',
           'TX-3,2024-03-02,"Loja, com vírgula",99.90,USD,',
         ),
       ),
     });
 
-    const outcome = await processor.process(event);
+    const outcome = await processor.process(event, FIRST_ATTEMPT);
 
     expect(outcome).toEqual({ status: 'completed', totalRows: 3, validRows: 2, invalidRows: 1 });
-    expect(batchWriter.batches.flat()).toEqual([
+    expect(state.transactions).toEqual([
       expect.objectContaining({ rowNumber: 1, externalId: 'TX-1', amountCents: -15075 }),
-      expect.objectContaining({
-        rowNumber: 3,
-        description: 'Loja, com vírgula',
-        category: null,
-        amountBrlCents: 49_950,
-        ptaxRate: '5.00000000',
-      }),
+      expect.objectContaining({ rowNumber: 3, amountBrlCents: 49_950, ptaxRate: '5.00000000' }),
     ]);
-    expect(statusRepository.events.at(-1)).toEqual({
-      type: 'completed',
-      counters: { totalRows: 3, validRows: 2, invalidRows: 1 },
-    });
+    expect(state.errors).toEqual([
+      { rowNumber: 2, field: 'date', value: '2024-02-30', reason: 'data inválida, use YYYY-MM-DD' },
+      expect.objectContaining({ rowNumber: 2, field: 'amount', value: 'abc' }),
+    ]);
+    expect(state.status).toBe('completed');
   });
 
-  it('divide em lotes do tamanho configurado e atualiza o progresso a cada lote', async () => {
-    const rows = Array.from({ length: 5 }, (_, i) => `TX-${i},2024-03-01,Item ${i},1.00,BRL,`);
-    const { processor, batchWriter, statusRepository } = setup({
-      reader: new StringFileReader(csv(...rows)),
+  it('divide em lotes e grava o checkpoint junto com cada lote', async () => {
+    const { processor, state } = setup({
+      reader: new StringFileReader(csv(...brlRows(5))),
       batchSize: 2,
     });
 
-    await processor.process(event);
+    await processor.process(event, FIRST_ATTEMPT);
 
-    expect(batchWriter.batches.map((batch) => batch.length)).toEqual([2, 2, 1]);
-    expect(statusRepository.events.filter((e) => e.type === 'progress')).toHaveLength(3);
+    expect(
+      state.batches.map((batch) => [batch.transactions.length, batch.counters.totalRows]),
+    ).toEqual([
+      [2, 2],
+      [2, 4],
+      [1, 5],
+    ]);
+  });
+
+  it('conta erros no tamanho do lote: arquivo todo inválido não acumula em memória', async () => {
+    const invalid = Array.from({ length: 5 }, (_, i) => `TX-${i},data-ruim,X,1.00,BRL,`);
+    const { processor, state } = setup({
+      reader: new StringFileReader(csv(...invalid)),
+      batchSize: 2,
+    });
+
+    await processor.process(event, FIRST_ATTEMPT);
+
+    expect(state.batches.map((batch) => batch.errors.length)).toEqual([2, 2, 1]);
   });
 
   it('aceita cabeçalho em qualquer ordem e com BOM', async () => {
@@ -92,7 +110,7 @@ describe('ImportProcessor', () => {
       ),
     });
 
-    await expect(processor.process(event)).resolves.toMatchObject({
+    await expect(processor.process(event, FIRST_ATTEMPT)).resolves.toMatchObject({
       status: 'completed',
       validRows: 1,
     });
@@ -103,100 +121,147 @@ describe('ImportProcessor', () => {
       reader: new StringFileReader(csv('TX-1,2024-03-01', 'TX-2,2024-03-01,Ok,1.00,BRL,')),
     });
 
-    await expect(processor.process(event)).resolves.toMatchObject({
+    await expect(processor.process(event, FIRST_ATTEMPT)).resolves.toMatchObject({
       status: 'completed',
       validRows: 1,
       invalidRows: 1,
     });
   });
 
-  it('falha a importação quando faltam colunas obrigatórias no cabeçalho', async () => {
-    const { processor, batchWriter, statusRepository } = setup({
-      reader: new StringFileReader('external_id,date\nTX-1,2024-03-01\n'),
-    });
-
-    const outcome = await processor.process(event);
-
-    expect(outcome).toMatchObject({ status: 'failed' });
-    expect(outcome.status === 'failed' && outcome.errorMessage).toContain(
-      'description, amount, currency',
-    );
-    expect(batchWriter.batches).toHaveLength(0);
-    expect(statusRepository.events.at(-1)?.type).toBe('failed');
-  });
-
-  it('marca como falha quando a gravação de um lote quebra no meio', async () => {
-    const rows = Array.from({ length: 4 }, (_, i) => `TX-${i},2024-03-01,Item,1.00,BRL,`);
-    const { processor, statusRepository } = setup({
-      reader: new StringFileReader(csv(...rows)),
-      batchSize: 2,
-      failOnBatch: 2,
-    });
-
-    const outcome = await processor.process(event);
-
-    expect(outcome).toMatchObject({ status: 'failed', errorMessage: 'conexão perdida' });
-    expect(statusRepository.events.at(-1)?.type).toBe('failed');
-  });
-
-  it('grava BRL sem conversão e converte moeda estrangeira pela PTAX', async () => {
-    const { processor, batchWriter } = setup({
+  it('converte moeda estrangeira pela PTAX e registra erro quando não há cotação', async () => {
+    const { processor, state } = setup({
       reader: new StringFileReader(
-        csv('TX-1,2024-03-01,Mercado,-10.00,BRL,', 'TX-2,2024-03-01,Hotel,-100.00,EUR,'),
+        csv('TX-1,2024-03-01,Hotel,-100.00,EUR,', 'TX-2,2024-03-20,Hoje,-1.00,EUR,'),
       ),
-      rates: new FixedRateProvider({ EUR: '5.45370000' }),
+      rates: new FixedRateProvider({ EUR: '5.45370000' }, '2024-03-19'),
     });
 
-    await processor.process(event);
+    const outcome = await processor.process(event, FIRST_ATTEMPT);
 
-    expect(batchWriter.batches.flat()).toEqual([
-      expect.objectContaining({ amountBrlCents: -1_000, ptaxRate: null, ptaxQuotedOn: null }),
-      expect.objectContaining({
-        amountBrlCents: -54_537,
-        ptaxRate: '5.45370000',
-        ptaxQuotedOn: '2024-03-01',
-      }),
+    expect(outcome).toMatchObject({ validRows: 1, invalidRows: 1 });
+    expect(state.transactions[0]).toMatchObject({
+      amountBrlCents: -54_537,
+      ptaxQuotedOn: '2024-03-01',
+    });
+    expect(state.errors).toEqual([
+      {
+        rowNumber: 2,
+        field: 'currency',
+        value: 'EUR',
+        reason: 'cotação PTAX indisponível para 2024-03-20',
+      },
     ]);
   });
 
-  it('conta como inválida a transação estrangeira sem PTAX (ex.: data de hoje)', async () => {
-    const { processor, batchWriter } = setup({
-      reader: new StringFileReader(
-        csv('TX-1,2024-03-01,Ok,1.00,USD,', 'TX-2,2024-03-20,Sem cotação ainda,1.00,USD,'),
-      ),
-      rates: new FixedRateProvider({ USD: '5.00000000' }, '2024-03-19'),
+  describe('falhas', () => {
+    it('erro permanente (cabeçalho inválido) falha sem retentativa', async () => {
+      const { processor, state } = setup({
+        reader: new StringFileReader('external_id,date\nTX-1,2024-03-01\n'),
+      });
+
+      const outcome = await processor.process(event, FIRST_ATTEMPT);
+
+      expect(outcome).toMatchObject({ status: 'failed', retryable: false });
+      expect(state.status).toBe('failed');
+      expect(state.errorMessage).toContain('description, amount, currency');
     });
 
-    await expect(processor.process(event)).resolves.toEqual({
-      status: 'completed',
-      totalRows: 2,
-      validRows: 1,
-      invalidRows: 1,
+    it('arquivo inexistente é falha permanente', async () => {
+      const { processor } = setup({ reader: new MissingFileReader() });
+
+      await expect(processor.process(event, FIRST_ATTEMPT)).resolves.toMatchObject({
+        status: 'failed',
+        retryable: false,
+      });
     });
-    expect(batchWriter.batches.flat()).toHaveLength(1);
+
+    it('erro transitório com tentativas restantes pede retentativa e deixa status retrying', async () => {
+      const { processor, state, writer } = setup({
+        reader: new StringFileReader(csv(...brlRows(2))),
+      });
+      writer.failOnBatches.add(1);
+      writer.failure = () => new PtaxUnavailableError('API fora do ar');
+
+      const outcome = await processor.process(event, FIRST_ATTEMPT);
+
+      expect(outcome).toEqual({ status: 'retry', errorMessage: 'API fora do ar' });
+      expect(state.status).toBe('retrying');
+    });
+
+    it('erro transitório na última tentativa falha e marca como retryable (vai para a DLQ)', async () => {
+      const { processor, state, writer } = setup({
+        reader: new StringFileReader(csv(...brlRows(2))),
+      });
+      writer.failOnBatches.add(1);
+      writer.failure = () => new PtaxUnavailableError('API fora do ar');
+
+      await expect(processor.process(event, LAST_ATTEMPT)).resolves.toMatchObject({
+        status: 'failed',
+        retryable: true,
+      });
+      expect(state.status).toBe('failed');
+    });
   });
 
-  it('marca como falha quando o arquivo não pode ser lido', async () => {
-    const { processor } = setup({ reader: new MissingFileReader() });
+  describe('retomada após falha', () => {
+    it('continua do checkpoint sem duplicar nem perder linhas', async () => {
+      const { processor, state, writer } = setup({
+        reader: new StringFileReader(csv(...brlRows(7))),
+        batchSize: 2,
+      });
+      writer.failOnBatches.add(3); // lotes 1 e 2 gravados; o 3º cai (rollback)
+      writer.failure = () => Object.assign(new Error('conexão caiu'), { code: 'ECONNRESET' });
 
-    await expect(processor.process(event)).resolves.toMatchObject({
-      status: 'failed',
-      errorMessage: expect.stringContaining('ENOENT'),
+      await expect(processor.process(event, FIRST_ATTEMPT)).resolves.toMatchObject({
+        status: 'retry',
+      });
+      expect(state.checkpoint.totalRows).toBe(4);
+
+      const outcome = await processor.process(event, FIRST_ATTEMPT);
+
+      expect(outcome).toEqual({ status: 'completed', totalRows: 7, validRows: 7, invalidRows: 0 });
+      expect(state.transactions.map((t) => t.rowNumber)).toEqual([1, 2, 3, 4, 5, 6, 7]);
+      expect(state.attempts).toBe(2);
     });
-  });
 
-  it('ignora o evento quando a importação não está mais pendente (reentrega)', async () => {
-    const statusRepository = new InMemoryImportStatusRepository(false);
-    const batchWriter = new RecordingBatchWriter();
-    const processor = new ImportProcessor(
-      statusRepository,
-      batchWriter,
-      new StringFileReader(csv('TX-1,2024-03-01,Ok,1.00,BRL,')),
-      new BrlConverter(new FixedRateProvider()),
-      { COPY_BATCH_SIZE: 10 },
-    );
+    it('ignora evento de importação já terminada (reentrega)', async () => {
+      const { processor, state } = setup({ reader: new StringFileReader(csv(...brlRows(1))) });
+      await processor.process(event, FIRST_ATTEMPT);
 
-    await expect(processor.process(event)).resolves.toEqual({ status: 'skipped' });
-    expect(batchWriter.batches).toHaveLength(0);
+      await expect(processor.process(event, FIRST_ATTEMPT)).resolves.toEqual({
+        status: 'skipped',
+        reason: 'already-finished',
+      });
+      expect(state.transactions).toHaveLength(1);
+    });
+
+    it('para sem mexer no estado quando outra tentativa assumiu (fencing)', async () => {
+      const state = new InMemoryImportState();
+      const repository = new InMemoryImportStatusRepository(state);
+      const writer = new InMemoryBatchWriter(state);
+      const processor = new ImportProcessor(
+        repository,
+        writer,
+        new StringFileReader(csv(...brlRows(4))),
+        new BrlConverter(new FixedRateProvider()),
+        { COPY_BATCH_SIZE: 2 },
+      );
+      // Simula uma entrega duplicada que assume a importação no meio do processamento.
+      const originalWrite = writer.write.bind(writer);
+      let stolen = false;
+      writer.write = async (claim, batch) => {
+        if (!stolen) {
+          stolen = true;
+          await repository.claim(event.importId);
+        }
+        return originalWrite(claim, batch);
+      };
+
+      const outcome = await processor.process(event, FIRST_ATTEMPT);
+
+      expect(outcome).toEqual({ status: 'skipped', reason: 'superseded' });
+      expect(state.transactions).toHaveLength(0);
+      expect(state.status).toBe('processing');
+    });
   });
 });

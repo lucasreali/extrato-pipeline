@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { type ConvertedTransaction } from '../imported-transaction';
-import { toCopyCsvLine } from './copy-csv';
+import { toErrorCopyLine, toTransactionCopyLine } from './copy-csv';
 
 const importId = '3f2b8c1e-7d4a-4f6b-9c2d-1a2b3c4d5e6f';
 
@@ -17,15 +17,15 @@ const transaction: ConvertedTransaction = {
   ptaxQuotedOn: null,
 };
 
-describe('toCopyCsvLine', () => {
+describe('toTransactionCopyLine', () => {
   it('serializa as colunas na ordem do COPY', () => {
-    expect(toCopyCsvLine(importId, transaction)).toBe(
+    expect(toTransactionCopyLine(importId, transaction)).toBe(
       `${importId},7,"TX-1",2024-03-01,"Mercado",-15075,BRL,"alimentação",-15075,,`,
     );
   });
 
   it('escapa aspas e preserva vírgulas e quebras de linha', () => {
-    const line = toCopyCsvLine(importId, {
+    const line = toTransactionCopyLine(importId, {
       ...transaction,
       description: 'Loja "A", filial\n2',
     });
@@ -33,11 +33,11 @@ describe('toCopyCsvLine', () => {
   });
 
   it('emite campo vazio sem aspas para valores nulos (NULL no Postgres)', () => {
-    expect(toCopyCsvLine(importId, { ...transaction, category: null })).toContain(',BRL,,');
+    expect(toTransactionCopyLine(importId, { ...transaction, category: null })).toContain(',BRL,,');
   });
 
   it('inclui a PTAX e a data da cotação para moeda estrangeira', () => {
-    const line = toCopyCsvLine(importId, {
+    const line = toTransactionCopyLine(importId, {
       ...transaction,
       currency: 'USD',
       amountCents: -3_000,
@@ -46,5 +46,17 @@ describe('toCopyCsvLine', () => {
       ptaxQuotedOn: '2024-03-01',
     });
     expect(line.endsWith(',USD,"alimentação",-14981,4.99370000,2024-03-01')).toBe(true);
+  });
+});
+
+describe('toErrorCopyLine', () => {
+  it('serializa o erro e corta valores muito longos', () => {
+    const line = toErrorCopyLine(importId, {
+      rowNumber: 3,
+      field: 'description',
+      value: 'x'.repeat(500),
+      reason: 'máximo de 500 caracteres',
+    });
+    expect(line).toBe(`${importId},3,description,"${'x'.repeat(200)}","máximo de 500 caracteres"`);
   });
 });

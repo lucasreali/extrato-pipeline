@@ -5,6 +5,7 @@ import {
   createDatabase,
   createPool,
   type Database,
+  importErrors,
   imports,
   ptaxRates,
   runMigrations,
@@ -19,18 +20,23 @@ import { CachedPtaxRateProvider } from '../exchange/adapters/cached-ptax-rate.pr
 import { DrizzlePtaxRateRepository } from '../exchange/adapters/drizzle-ptax-rate.repository';
 import { BrlConverter } from '../exchange/brl-converter';
 import { Clock } from '../exchange/ports/clock';
-import { PtaxQuoteSource } from '../exchange/ports/ptax-quote.source';
+import { PtaxQuoteSource, PtaxUnavailableError } from '../exchange/ports/ptax-quote.source';
 import { DrizzleImportStatusRepository } from './adapters/drizzle-import-status.repository';
 import { LocalImportFileReader } from './adapters/local-import-file.reader';
-import { PgCopyTransactionWriter } from './adapters/pg-copy-transaction.writer';
+import { PgCopyImportBatchWriter } from './adapters/pg-copy-import-batch.writer';
 import { ImportProcessor } from './import-processor';
 
 /** Fonte PTAX controlada: USD a 5,0 em 01/03/2024 (sexta) e a 5,2 em 04/03 (segunda). */
 class StubPtaxSource extends PtaxQuoteSource {
   calls = 0;
 
+  readonly unavailableFor = new Set<string>();
+
   async fetchClosingQuotes(currency: string): Promise<PtaxQuote[]> {
     this.calls++;
+    if (this.unavailableFor.has(currency)) {
+      throw new PtaxUnavailableError(`API PTAX fora do ar (${currency})`);
+    }
     if (currency !== 'USD') return [];
     return [
       { currency, quotedOn: '2024-03-01', buyRate: '4.99000000', sellRate: '5.00000000' },
@@ -38,6 +44,8 @@ class StubPtaxSource extends PtaxQuoteSource {
     ];
   }
 }
+
+const FIRST_ATTEMPT = { isLastAttempt: false };
 
 class FixedClock extends Clock {
   today(): string {
@@ -63,7 +71,7 @@ describe('Pipeline de importação com PostgreSQL real', () => {
     ptaxSource = new StubPtaxSource();
     processor = new ImportProcessor(
       new DrizzleImportStatusRepository(db),
-      new PgCopyTransactionWriter(pool),
+      new PgCopyImportBatchWriter(pool),
       new LocalImportFileReader({ UPLOAD_DIR: uploadDir }),
       new BrlConverter(
         new CachedPtaxRateProvider(
@@ -113,11 +121,14 @@ describe('Pipeline de importação com PostgreSQL real', () => {
     ].join('\n');
     const { id, storageKey } = await createImport(content);
 
-    const outcome = await processor.process({
-      importId: id,
-      storageKey,
-      requestedAt: new Date().toISOString(),
-    });
+    const outcome = await processor.process(
+      {
+        importId: id,
+        storageKey,
+        requestedAt: new Date().toISOString(),
+      },
+      FIRST_ATTEMPT,
+    );
 
     expect(outcome).toEqual({ status: 'completed', totalRows: 5, validRows: 4, invalidRows: 1 });
 
@@ -165,11 +176,14 @@ describe('Pipeline de importação com PostgreSQL real', () => {
     ].join('\n');
     const { id, storageKey } = await createImport(content);
 
-    const outcome = await processor.process({
-      importId: id,
-      storageKey,
-      requestedAt: new Date().toISOString(),
-    });
+    const outcome = await processor.process(
+      {
+        importId: id,
+        storageKey,
+        requestedAt: new Date().toISOString(),
+      },
+      FIRST_ATTEMPT,
+    );
 
     expect(outcome).toEqual({ status: 'completed', totalRows: 5, validRows: 4, invalidRows: 1 });
     const stored = await db
@@ -197,14 +211,84 @@ describe('Pipeline de importação com PostgreSQL real', () => {
     expect(sunday).toMatchObject({ quotedOn: '2024-03-01', sellRate: '5.00000000' });
   });
 
+  it('grava um registro por campo inválido em import_errors', async () => {
+    const { id, storageKey } = await createImport(
+      'external_id,date,description,amount,currency\n,2024-02-30,Ok,abc,BRL\nTX-2,2024-03-01,Ok,1.00,ARS\n',
+    );
+
+    await processor.process(
+      { importId: id, storageKey, requestedAt: new Date().toISOString() },
+      FIRST_ATTEMPT,
+    );
+
+    const errors = await db
+      .select({
+        rowNumber: importErrors.rowNumber,
+        field: importErrors.field,
+        value: importErrors.value,
+      })
+      .from(importErrors)
+      .where(eq(importErrors.importId, id))
+      .orderBy(asc(importErrors.id));
+    expect(errors).toEqual([
+      { rowNumber: 1, field: 'external_id', value: '' },
+      { rowNumber: 1, field: 'date', value: '2024-02-30' },
+      { rowNumber: 1, field: 'amount', value: 'abc' },
+      { rowNumber: 2, field: 'currency', value: 'ARS' },
+    ]);
+  });
+
+  it('retoma do checkpoint após falha da API PTAX, sem duplicar linhas', async () => {
+    // Lotes de 3: o 1º (BRL) é gravado; o 2º precisa de cotação GBP e a API está fora.
+    const content = [
+      'external_id,date,description,amount,currency',
+      'TX-1,2024-03-01,a,1.00,BRL',
+      'TX-2,2024-03-01,b,1.00,BRL',
+      'TX-3,2024-03-01,c,1.00,BRL',
+      'TX-4,2024-03-01,d,1.00,BRL',
+      'TX-5,2024-03-01,e,1.00,GBP',
+      'TX-6,2024-03-01,f,1.00,BRL',
+      'TX-7,2024-03-01,g,1.00,BRL',
+    ].join('\n');
+    const { id, storageKey } = await createImport(content);
+    const event = { importId: id, storageKey, requestedAt: new Date().toISOString() };
+    ptaxSource.unavailableFor.add('GBP');
+
+    await expect(processor.process(event, FIRST_ATTEMPT)).resolves.toMatchObject({
+      status: 'retry',
+    });
+    const [afterFailure] = await db.select().from(imports).where(eq(imports.id, id));
+    expect(afterFailure).toMatchObject({ status: 'retrying', totalRows: 3, attempts: 1 });
+
+    ptaxSource.unavailableFor.delete('GBP');
+    await expect(processor.process(event, FIRST_ATTEMPT)).resolves.toMatchObject({
+      status: 'completed',
+      totalRows: 7,
+      validRows: 6,
+      invalidRows: 1, // GBP: o stub não publica cotação para ela
+    });
+
+    const rows = await db
+      .select({ rowNumber: transactions.rowNumber })
+      .from(transactions)
+      .where(eq(transactions.importId, id))
+      .orderBy(asc(transactions.rowNumber));
+    expect(rows.map((row) => row.rowNumber)).toEqual([1, 2, 3, 4, 6, 7]);
+    const [finished] = await db.select().from(imports).where(eq(imports.id, id));
+    expect(finished).toMatchObject({ status: 'completed', attempts: 2, processingToken: null });
+  });
+
   it('marca a importação como falha quando o cabeçalho é inválido', async () => {
     const { id, storageKey } = await createImport('foo,bar\n1,2\n');
 
-    const outcome = await processor.process({
-      importId: id,
-      storageKey,
-      requestedAt: new Date().toISOString(),
-    });
+    const outcome = await processor.process(
+      {
+        importId: id,
+        storageKey,
+        requestedAt: new Date().toISOString(),
+      },
+      FIRST_ATTEMPT,
+    );
 
     expect(outcome.status).toBe('failed');
     const [importRow] = await db.select().from(imports).where(eq(imports.id, id));
@@ -218,8 +302,11 @@ describe('Pipeline de importação com PostgreSQL real', () => {
     );
     const event = { importId: id, storageKey, requestedAt: new Date().toISOString() };
 
-    await processor.process(event);
-    await expect(processor.process(event)).resolves.toEqual({ status: 'skipped' });
+    await processor.process(event, FIRST_ATTEMPT);
+    await expect(processor.process(event, FIRST_ATTEMPT)).resolves.toEqual({
+      status: 'skipped',
+      reason: 'already-finished',
+    });
 
     const stored = await db.select().from(transactions).where(eq(transactions.importId, id));
     expect(stored).toHaveLength(1);

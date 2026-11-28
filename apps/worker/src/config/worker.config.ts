@@ -13,6 +13,15 @@ const workerConfigSchema = z.object({
   PTAX_MAX_ATTEMPTS: z.coerce.number().int().positive().default(4),
   PTAX_RETRY_BASE_DELAY_MS: z.coerce.number().int().positive().default(500),
   PTAX_WINDOW_DAYS: z.coerce.number().int().positive().default(120),
+  /**
+   * Espera antes de cada retentativa após falha transitória ("5000,30000,120000" =
+   * 3 retentativas: 5 s, 30 s e 2 min). Esgotadas, a mensagem vai para a DLQ.
+   */
+  IMPORT_RETRY_DELAYS_MS: z
+    .string()
+    .default('5000,30000,120000')
+    .transform((value) => value.split(',').map((delay) => Number(delay.trim())))
+    .pipe(z.array(z.number().int().positive()).min(1)),
 });
 
 export type WorkerConfig = z.infer<typeof workerConfigSchema>;
