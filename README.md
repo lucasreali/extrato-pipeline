@@ -1,40 +1,94 @@
 # Extrato Pipeline
 
 [![CI](https://github.com/lucasreali/extrato-pipeline/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/lucasreali/extrato-pipeline/actions/workflows/ci.yml)
+![Node.js 24](https://img.shields.io/badge/Node.js-24-339933?logo=node.js&logoColor=white)
+![NestJS 12](https://img.shields.io/badge/NestJS-12-E0234E?logo=nestjs&logoColor=white)
+![PostgreSQL 18](https://img.shields.io/badge/PostgreSQL-18-4169E1?logo=postgresql&logoColor=white)
+![RabbitMQ 4](https://img.shields.io/badge/RabbitMQ-4-FF6600?logo=rabbitmq&logoColor=white)
+![TypeScript strict](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)
 
-Importa extratos bancários grandes (CSV com milhões de transações) em stream, com
-**NestJS**, **RabbitMQ** e **PostgreSQL**: a api recebe o arquivo sem carregá-lo em memória e
-um worker o processa linha a linha, gravando em lotes com `COPY`.
+Sistema que importa **extratos bancários grandes** (CSV com milhões de transações), converte cada
+transação em moeda estrangeira para reais pela **cotação PTAX do Banco Central** e guarda tudo no
+PostgreSQL. O arquivo nunca é carregado inteiro em memória: ele passa em **stream** da requisição
+HTTP até o `COPY` do banco.
 
-> Em construção. Arquitetura, benchmark, otimização de queries e resiliência
-> serão documentados aqui ao longo das próximas fases.
+O projeto foi feito para estudo e portfólio. Este README explica **como** o sistema funciona e
+**por que** cada decisão foi tomada, para servir de material de revisão.
+
+> **Status:** fases 1 a 4 concluídas (pipeline, CI, PTAX e resiliência). As fases 5
+> (relatórios e otimização de queries) e 6 (benchmark) estão em andamento. Veja o
+> [roadmap](#roadmap).
+
+---
+
+## Sumário
+
+- [O que este projeto demonstra](#o-que-este-projeto-demonstra)
+- [Como rodar](#como-rodar)
+- [Arquitetura](#arquitetura)
+- [O caminho de uma importação](#o-caminho-de-uma-importação)
+- [Streaming e memória constante](#streaming-e-memória-constante)
+- [Ciclo de vida de uma importação](#ciclo-de-vida-de-uma-importação)
+- [Cotação PTAX](#cotação-ptax)
+- [Resiliência](#resiliência)
+- [Modelo de dados](#modelo-de-dados)
+- [API HTTP](#api-http)
+- [Organização do código](#organização-do-código)
+- [Testes](#testes)
+- [CI e Docker](#ci-e-docker)
+- [Decisões técnicas](#decisões-técnicas)
+- [Perguntas de entrevista](#perguntas-de-entrevista)
+- [Limitações conhecidas](#limitações-conhecidas)
+- [Roadmap](#roadmap)
+- [Glossário](#glossário)
+
+---
+
+## O que este projeto demonstra
+
+| Requisito                           | Onde está                                                                                                                                      |
+| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| Node.js + NestJS com microsserviços | `apps/api` (HTTP) e `apps/worker` (microsserviço RabbitMQ), dois processos independentes                                                       |
+| RabbitMQ e processamento assíncrono | Evento `import.requested`, ack manual, [filas de retry com atraso e DLQ](#retry-em-dois-níveis)                                                |
+| Grandes volumes com streaming       | Upload direto para o disco e leitura linha a linha com backpressure: [memória constante](#streaming-e-memória-constante)                       |
+| PostgreSQL e desempenho             | `COPY FROM STDIN` em lotes, [checkpoint transacional](#checkpoint-transacional), paginação keyset (otimização com `EXPLAIN ANALYZE` na fase 5) |
+| Integração de APIs                  | [Cliente da API PTAX](#cotação-ptax) com timeout, retry com backoff e jitter, validação de resposta e cache em três camadas                    |
+| Clean Code e arquitetura            | Domínio sem framework, portas e adapters, [decisões registradas](#decisões-técnicas)                                                           |
+| Testes                              | 140 testes unitários (Vitest) e testes de integração com Postgres e RabbitMQ reais (Testcontainers)                                            |
+| Git, Docker e CI                    | Commits pequenos e descritivos, Docker multi-stage, `docker compose up` sobe tudo, GitHub Actions a cada push                                  |
+
+---
 
 ## Como rodar
 
-Requer Docker.
+Requisitos: Docker. Para rodar os testes e o gerador de CSV fora do Docker: Node.js 24 e pnpm 12.
 
 ```bash
 docker compose up --build
 ```
 
-Sobe postgres, rabbitmq, aplica as migrações e inicia `api` (porta 3000) e `worker`.
+Isso sobe PostgreSQL, RabbitMQ, aplica as migrações e inicia a `api` (porta 3000) e o `worker`.
 Se a porta 3000 estiver ocupada: `API_PORT=3001 docker compose up --build`.
+O painel do RabbitMQ fica em <http://localhost:15672> (usuário e senha `extrato`).
 
 ### Importar um extrato
 
 ```bash
-# Gera um CSV sintético (seed fixa: o mesmo arquivo a cada execução)
 pnpm install
+
+# Gera um CSV sintético. A seed é fixa: o mesmo comando gera sempre o mesmo arquivo.
 pnpm generate:csv --rows 1000000 --out data/extrato-1m.csv
 
 # Envia em stream (curl -T não carrega o arquivo em memória)
-curl -T data/extrato-1m.csv -H 'Content-Type: text/csv' 'http://localhost:3000/imports?filename=extrato-1m.csv'
+curl -T data/extrato-1m.csv -H 'Content-Type: text/csv' \
+  'http://localhost:3000/imports?filename=extrato-1m.csv'
 
-# Acompanha o progresso
+# Acompanha o progresso e consulta os erros
 curl http://localhost:3000/imports/<id>
+curl 'http://localhost:3000/imports/<id>/errors?limit=20'
 ```
 
-Formato esperado do CSV:
+### Formato do CSV
 
 ```csv
 external_id,date,description,amount,currency,category
@@ -42,27 +96,856 @@ TX-1,2024-03-15,Mercado,-150.75,BRL,alimentação
 TX-2,2024-03-16,"Hotel, Lisboa",-320.00,EUR,viagem
 ```
 
-Moedas aceitas: `BRL` e as 10 com PTAX publicada pelo Banco Central (`AUD`, `CAD`, `CHF`,
-`DKK`, `EUR`, `GBP`, `JPY`, `NOK`, `SEK`, `USD`). Transações estrangeiras são convertidas
-para reais pela PTAX de venda do dia; em fim de semana e feriado vale a do último dia útil.
+| Coluna        | Regra                                                                          |
+| ------------- | ------------------------------------------------------------------------------ |
+| `external_id` | obrigatório, até 64 caracteres                                                 |
+| `date`        | data real no formato `YYYY-MM-DD` (rejeita `2024-02-30`)                       |
+| `description` | obrigatório, até 500 caracteres; pode ter vírgula, aspas e quebra de linha     |
+| `amount`      | ponto decimal, até 2 casas, negativo para débito (`-1234.56`)                  |
+| `currency`    | `BRL` ou uma das 10 moedas com PTAX: `AUD CAD CHF DKK EUR GBP JPY NOK SEK USD` |
+| `category`    | opcional, até 64 caracteres                                                    |
 
-## Desenvolvimento
+As colunas podem vir em qualquer ordem e o arquivo pode ter BOM. Uma linha inválida não derruba
+a importação: ela é contada e cada campo com problema vai para o [relatório de erros](#api-http).
 
-| Comando                 | O que faz                                                  |
-| ----------------------- | ---------------------------------------------------------- |
-| `pnpm lint`             | Biome (lint + formatação)                                  |
-| `pnpm typecheck`        | TypeScript strict em todos os pacotes                      |
-| `pnpm test`             | Testes unitários (Vitest)                                  |
-| `pnpm test:integration` | Testes de integração com Postgres real (Testcontainers)    |
-| `pnpm build`            | Compila os pacotes na ordem das dependências               |
-| `pnpm generate:csv`     | Gera CSV sintético (`--rows`, `--seed`, `--invalid-ratio`) |
+### Demonstração: a API do Banco Central fora do ar
 
-## Estrutura
+```bash
+# 1. Aponta o worker para um endereço que não existe e acelera as retentativas
+PTAX_BASE_URL=http://ptax.invalid IMPORT_RETRY_DELAYS_MS=1000,2000,3000 \
+  docker compose up -d worker
+
+# 2. Importa um arquivo com moeda estrangeira e acompanha o status
+#    processing -> retrying -> processing -> ... -> failed
+pnpm generate:csv --rows 2000 --seed 7 --out data/queda.csv
+curl -T data/queda.csv -H 'Content-Type: text/csv' http://localhost:3000/imports
+
+# 3. A mensagem esgotou as tentativas e está na DLQ
+docker compose exec rabbitmq rabbitmqctl list_queues name messages
+
+# 4. Volta ao normal
+docker compose up -d worker
+```
+
+> Se o cache de cotações no Postgres já tiver as datas do arquivo, o worker nem chama a API e a
+> importação conclui normalmente. Isso é o [cache persistente](#cache-em-três-camadas)
+> funcionando. Para ver a queda, use datas novas ou esvazie a tabela:
+> `docker compose exec postgres psql -U extrato -c 'truncate ptax_rates'` e reinicie o worker.
+
+### Comandos de desenvolvimento
+
+| Comando                 | O que faz                                                                     |
+| ----------------------- | ----------------------------------------------------------------------------- |
+| `pnpm lint`             | Biome (lint e formatação), falhando também com warnings                       |
+| `pnpm format`           | Aplica a formatação e as correções seguras do Biome                           |
+| `pnpm typecheck`        | TypeScript strict em todos os pacotes e scripts                               |
+| `pnpm test`             | Testes unitários (Vitest), sem Docker                                         |
+| `pnpm test:integration` | Testes de integração com Postgres e RabbitMQ reais (precisa Docker)           |
+| `pnpm build`            | Compila os pacotes na ordem das dependências (`tsc -b`)                       |
+| `pnpm db:generate`      | Gera uma migração a partir do schema Drizzle                                  |
+| `pnpm generate:csv`     | Gera CSV sintético (`--rows`, `--seed`, `--foreign-ratio`, `--invalid-ratio`) |
+
+---
+
+## Arquitetura
+
+```mermaid
+flowchart LR
+    client([Cliente<br/>curl / sistema])
+
+    subgraph api["apps/api (NestJS HTTP)"]
+        upload["POST /imports<br/>upload em stream"]
+        status["GET /imports/:id<br/>GET /imports/:id/errors"]
+    end
+
+    subgraph worker["apps/worker (NestJS microservice)"]
+        consumer["Consumer<br/>import.requested"]
+        pipeline["Pipeline em stream<br/>parse, valida, converte"]
+    end
+
+    disk[("Volume<br/>/data/uploads")]
+    pg[("PostgreSQL<br/>imports, transactions,<br/>import_errors, ptax_rates")]
+    mq{{"RabbitMQ<br/>imports, retry, dlq"}}
+    bcb["API PTAX<br/>Banco Central"]
+
+    client -->|CSV| upload
+    client --> status
+    upload -->|grava em stream| disk
+    upload -->|registra pending| pg
+    upload -->|publica evento| mq
+    status --> pg
+    mq -->|entrega| consumer
+    consumer --> pipeline
+    pipeline -->|lê linha a linha| disk
+    pipeline -->|cotações em cache| pg
+    pipeline -->|cotações que faltam| bcb
+    pipeline -->|COPY em lotes| pg
+    consumer -->|retry ou DLQ| mq
+```
+
+**Por que dois processos?** O upload e o processamento têm perfis diferentes. A api precisa
+responder rápido e aceitar muitos uploads simultâneos. O worker faz trabalho pesado e demorado. Separados:
+
+- **Resposta imediata:** a api responde `202 Accepted` em milissegundos, independente do tamanho do arquivo.
+- **Escala independente:** dá para subir mais workers sem mexer na api. Cada worker processa um arquivo por vez (`prefetchCount: 1`).
+- **Absorção de picos:** se o worker cair, os uploads continuam funcionando e as mensagens esperam na fila.
+
+**Por que o evento carrega só o `importId` e a chave do arquivo?** Mensagens pequenas são rápidas
+e baratas no broker. O estado vive no banco, então qualquer worker consegue retomar o trabalho a partir dele.
+O arquivo fica num volume compartilhado; em produção seria um object storage como S3. A interface
+`FileStorage` existe para essa troca não afetar o resto do código.
+
+---
+
+## O caminho de uma importação
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor C as Cliente
+    participant A as api
+    participant D as Disco
+    participant P as PostgreSQL
+    participant Q as RabbitMQ
+    participant W as worker
+    participant B as API PTAX
+
+    C->>A: POST /imports (text/csv, em stream)
+    A->>D: pipeline(request, limite de bytes, arquivo)
+    A->>P: INSERT imports (status pending)
+    A->>Q: publica import.requested { importId, storageKey }
+    A-->>C: 202 Accepted { id, status: pending }
+
+    Q->>W: entrega a mensagem (ack manual)
+    W->>P: claim: status processing + token novo
+    loop a cada lote de 10.000 linhas
+        W->>D: lê e faz parse em stream
+        W->>W: valida cada linha
+        W->>P: busca cotações em cache
+        opt cotação que falta
+            W->>B: busca uma janela de dias
+            W->>P: salva cotações em ptax_rates
+        end
+        W->>P: BEGIN, COPY transactions, COPY import_errors, checkpoint, COMMIT
+    end
+    W->>P: status completed
+    W->>Q: ack
+
+    C->>A: GET /imports/:id
+    A-->>C: { status: completed, totalRows, validRows, invalidRows }
+```
+
+Pontos para notar:
+
+1. **Passos 1 a 5:** a api não lê o conteúdo do arquivo. Ela só conta bytes para aplicar o limite (2 GiB por padrão).
+2. **Passo 7:** o _claim_ é um `UPDATE ... WHERE status IN (...) RETURNING`, uma operação atômica. É ele que decide quem processa e de onde retomar.
+3. **Laço:** o `COPY` do lote, o `COPY` dos erros e o checkpoint são gravados **na mesma transação**. Veja [checkpoint transacional](#checkpoint-transacional).
+4. **Ack:** a mensagem só sai da fila no fim, depois que o resultado está gravado no banco.
+
+---
+
+## Streaming e memória constante
+
+```mermaid
+flowchart LR
+    file[("arquivo<br/>no disco")] -->|createReadStream<br/>chunks de 64 KiB| parser["csv-parse<br/>registro a registro"]
+    parser -->|for await| validate["validateTransactionRow"]
+    validate --> batch["lote<br/>até 10.000 itens"]
+    batch -->|lote cheio| convert["conversão PTAX<br/>uma consulta por lote"]
+    convert --> copy["COPY FROM STDIN<br/>+ checkpoint"]
+    copy -.->|"só depois do COMMIT<br/>o for await pede a<br/>próxima linha"| parser
+```
+
+O trecho central de [`import-processor.ts`](apps/worker/src/imports/import-processor.ts):
+
+```ts
+for await (const row of rows) {
+  // pede a próxima linha ao parser
+  // ...valida e acumula no lote
+  if (pending.length + errors.length >= this.batchSize) {
+    await this.flush(claim, pending, errors, counters); // espera o COMMIT
+    pending = [];
+    errors = [];
+  }
+}
+```
+
+**Backpressure** é o mecanismo que impede uma etapa rápida de inundar uma lenta. Aqui ele acontece sozinho:
+
+- **No worker:** enquanto o `await this.flush(...)` não termina, o `for await` não pede outra linha. O `csv-parse` então para de consumir o stream do arquivo, e o `createReadStream` para de ler do disco. Por isso a memória fica limitada a **um lote** (`COPY_BATCH_SIZE`), seja o arquivo de 1 MB ou de 5 GB.
+- **No upload:** o `pipeline(request, contador, arquivo)` faz o mesmo. Se o disco ficar lento, o Node para de ler o socket, e o TCP faz o cliente desacelerar.
+
+**Por que `COPY` e não `INSERT`?**
+
+- **Custo por linha:** cada `INSERT` passa por parse, planejamento e uma ida e volta na rede. O `COPY FROM STDIN` abre um canal e recebe um fluxo contínuo de linhas, sem esse custo por linha. Em carga em massa, costuma ser uma ordem de grandeza mais rápido que `INSERT` linha a linha.
+- **Encaixe com o stream:** o `pg-copy-streams` expõe o `COPY` como um stream gravável, então ele se liga direto ao pipeline com backpressure.
+- **Formato:** usamos `FORMAT csv` e sempre colocamos campos de texto entre aspas. Assim vírgulas, aspas e quebras de linha na descrição são seguras. Campo vazio sem aspas vira `NULL`.
+
+**Por que lotes e não um `COPY` só para o arquivo inteiro?**
+
+- **Transação longa:** um `COPY` único seria uma transação gigante. Ela segura recursos do banco por minutos e, se falhar na linha 4.999.999, desfaz tudo.
+- **Progresso:** com lotes, o progresso fica visível em `GET /imports/:id`.
+- **Retomada:** uma retentativa recomeça do último lote confirmado, e não do zero.
+
+---
+
+## Ciclo de vida de uma importação
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: upload recebido
+    pending --> processing: worker assume (claim)
+    pending --> failed: falha ao publicar o evento
+    processing --> completed: arquivo processado
+    processing --> retrying: falha transitória com tentativas restantes
+    retrying --> processing: TTL da fila de retry expira
+    processing --> processing: reentrega após queda do worker
+    processing --> failed: falha permanente ou tentativas esgotadas
+    completed --> [*]
+    failed --> [*]
+```
+
+- **`pending`:** o arquivo está salvo e o evento foi publicado.
+- **`processing`:** um worker tem o _token_ da importação e está gravando lotes.
+- **`retrying`:** a última tentativa falhou por um motivo transitório e a mensagem está esperando numa fila de retry. O campo `errorMessage` mostra o motivo.
+- **`completed` e `failed`:** são estados finais. Um evento reentregue para uma importação nesses estados é ignorado.
+
+O campo `attempts` conta quantas vezes o processamento começou.
+
+---
+
+## Cotação PTAX
+
+A PTAX é a taxa de câmbio de referência calculada pelo Banco Central a partir das operações do
+dia. Ela é publicada em vários boletins por dia útil; a oficial é o **boletim de fechamento**. A
+API é pública e não pede chave: `olinda.bcb.gov.br`, serviço PTAX, recurso `CotacaoMoedaPeriodo`.
+
+### Regras de negócio
+
+| Situação                       | Regra                                                                                                                 |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| Transação em BRL               | Não consulta nada: `amount_brl_cents = amount_cents`, `ptax_rate` nulo                                                |
+| Dia útil                       | Usa a PTAX de fechamento do próprio dia                                                                               |
+| Fim de semana ou feriado       | Usa a do **último dia útil anterior**; `ptax_quoted_on` mostra qual dia foi usado                                     |
+| Data de hoje ou futura         | A PTAX ainda não fechou: a linha vira **inválida** ("cotação PTAX indisponível")                                      |
+| API fora do ar após os retries | A **importação** falha e entra no [retry da fila](#retry-em-dois-níveis): o problema é de infraestrutura, não do dado |
+
+Usamos a **PTAX de venda** para converter. A de compra também fica salva no cache.
+
+A distinção entre as duas últimas linhas é importante. "Não existe cotação para esta data" é um
+fato sobre o dado e não muda se tentarmos de novo. "Não consegui perguntar" é um problema
+momentâneo e merece retentativa.
+
+### Cache em três camadas
+
+```mermaid
+flowchart TD
+    req["lote com N transações estrangeiras<br/>chaves (moeda, data) únicas"] --> mem{"memória<br/>do worker"}
+    mem -->|todas encontradas| done([converte o lote])
+    mem -->|faltam algumas| db{"tabela<br/>ptax_rates"}
+    db -->|todas encontradas| done
+    db -->|faltam algumas| api["API do Banco Central<br/>1 requisição por janela"]
+    api --> resolve["resolveApplicableRates<br/>resolve cada dia da janela"]
+    resolve --> save["salva em ptax_rates<br/>ON CONFLICT DO NOTHING"]
+    save --> done
+```
+
+- **Memória:** cada processo do worker tem um cache próprio. É a camada mais rápida e evita até a ida ao banco.
+- **Postgres (`ptax_rates`):** é compartilhado por todos os workers e sobrevive a reinícios. A tabela guarda fatos imutáveis ("a PTAX aplicável ao dia X é a publicada no dia Q"), então **nunca precisa ser invalidada**.
+- **API:** só é chamada para o que falta. Uma falta para (USD, d) busca a janela `[d − 10 dias, d + 120 dias]` numa única requisição e resolve todos os dias dela. Um extrato com 2 anos em 7 moedas custou **49 requisições** no teste com a API real, em vez de ~5 mil.
+  - Os 10 dias para trás cobrem fim de semana e feriado prolongado: o maior intervalo sem PTAX é o Carnaval.
+  - A janela nunca passa de ontem, porque a PTAX de hoje ainda pode mudar.
+
+### Conversão exata
+
+[`convertToBrlCents`](packages/domain/src/exchange/exchange-rate.ts) multiplica centavos por
+uma taxa com até 8 casas usando `BigInt` e arredonda _half-up_, afastando do zero.
+
+- **Por que não `float`:** `0.29 * 100` dá `28.999999999999996` em ponto flutuante. Em valores grandes o erro aparece nos centavos.
+- **Como o dinheiro é guardado:** sempre em **centavos inteiros**, `bigint` no banco.
+- **Como a taxa é guardada:** como texto decimal, `numeric(18,8)` no banco. Ela nunca passa por `number`.
+
+---
+
+## Resiliência
+
+### Retry em dois níveis
+
+```mermaid
+flowchart LR
+    subgraph n1["Nível 1: dentro da tentativa (blips de segundos)"]
+        direction LR
+        http["fetch PTAX<br/>timeout 10 s"] -->|"falha transitória"| backoff["backoff exponencial<br/>com jitter<br/>até 4 tentativas"]
+        backoff --> http
+    end
+    subgraph n2["Nível 2: na fila (quedas de minutos)"]
+        direction LR
+        main[["imports"]] -->|"falha transitória"| r1[["imports.retry.5s"]]
+        r1 -->|"TTL expira"| main
+        main -->|"2ª falha"| r2[["imports.retry.30s"]]
+        r2 -->|"TTL expira"| main
+        main -->|"3ª falha"| r3[["imports.retry.2m"]]
+        r3 -->|"TTL expira"| main
+        main -->|"esgotou"| dlq[["imports.dlq"]]
+    end
+    n1 -->|"esgotou: PtaxUnavailableError"| n2
+```
+
+**Nível 1, em processo** ([`retry.ts`](apps/worker/src/common/retry.ts) e [`bcb-ptax.client.ts`](apps/worker/src/exchange/adapters/bcb-ptax.client.ts)):
+
+- **Tentativas:** cada chamada HTTP tem timeout próprio (`AbortSignal.timeout`) e é repetida até 4 vezes.
+- **Espera:** cresce exponencialmente com _full jitter_, um valor aleatório entre 0 e `min(10 s, 500 ms × 2^n)`. O jitter evita que vários workers que falharam juntos voltem a bater na API no mesmo instante, o chamado "thundering herd".
+- **O que é repetido:** só erros transitórios (rede, timeout, 5xx, 429). Um 4xx ou uma resposta fora do formato (validada com Zod) não melhora tentando de novo.
+
+**Nível 2, na fila** ([`import-queue-topology.ts`](apps/worker/src/messaging/import-queue-topology.ts)): para quedas mais longas, segurar a
+mensagem dentro do worker por minutos seria ruim, porque ele ficaria parado. Em vez disso, a mensagem vai
+para uma **fila de retry com TTL**:
+
+- **Como volta:** cada fila de retry tem `x-message-ttl` e `x-dead-letter-routing-key: imports`. Quando o TTL expira, o próprio RabbitMQ devolve a mensagem para a fila principal. Não precisa de plugin nem de agendador.
+- **Por que uma fila por nível de atraso:** com uma fila só e TTL por mensagem, o RabbitMQ só expira a mensagem da **cabeça** da fila. Uma mensagem de 2 min seguraria as de 5 s que chegaram depois dela (_head-of-line blocking_).
+- **Contagem:** o número de retentativas viaja no header `x-retry-count`. Os atrasos são configuráveis em `IMPORT_RETRY_DELAYS_MS`.
+
+### Transitório ou permanente?
+
+[`isTransientError`](apps/worker/src/common/transient-error.ts) decide o destino de cada falha:
+
+| Falha                                                    | Tipo        | Destino                                                              |
+| -------------------------------------------------------- | ----------- | -------------------------------------------------------------------- |
+| API PTAX fora do ar (após o nível 1)                     | transitória | fila de retry; esgotou: `failed` e DLQ                               |
+| Conexão com o Postgres caiu (SQLSTATE `08xxx`, `57P01`)  | transitória | fila de retry                                                        |
+| Excesso de conexões, deadlock (`53300`, `40P01`)         | transitória | fila de retry                                                        |
+| Cabeçalho do CSV sem colunas obrigatórias                | permanente  | `failed` na hora                                                     |
+| CSV malformado (aspas não fechadas), arquivo inexistente | permanente  | `failed` na hora                                                     |
+| Payload do evento inválido                               | permanente  | DLQ na hora (não dá nem para achar a importação)                     |
+| Linha inválida                                           | dado        | conta como inválida, vai para `import_errors`, a importação continua |
+
+**Por que falha permanente não vai para a DLQ?** A DLQ é para o que **pode** dar certo se for
+reprocessado depois, como quando a API voltar. Um cabeçalho errado vai falhar sempre. Para esse caso, o status
+`failed` com a mensagem no banco já é a informação que o usuário precisa.
+
+### Checkpoint transacional
+
+```mermaid
+sequenceDiagram
+    participant W as worker (tentativa 1)
+    participant P as PostgreSQL
+    participant W2 as worker (tentativa 2)
+
+    W->>P: BEGIN, COPY lote 1 (linhas 1-10.000), checkpoint total_rows = 10.000, COMMIT
+    W->>P: BEGIN, COPY lote 2 (linhas 10.001-20.000), checkpoint total_rows = 20.000, COMMIT
+    W->>P: BEGIN, COPY lote 3...
+    Note over W: API PTAX cai, ROLLBACK do lote 3
+    W->>P: status retrying
+    Note over W2: 5 s depois, a mensagem volta da fila de retry
+    W2->>P: claim, devolve checkpoint total_rows = 20.000
+    W2->>W2: pula as linhas 1 a 20.000 do arquivo
+    W2->>P: BEGIN, COPY lote 3 (linhas 20.001-30.000), checkpoint, COMMIT
+    W2->>P: status completed
+```
+
+[`pg-copy-import-batch.writer.ts`](apps/worker/src/imports/adapters/pg-copy-import-batch.writer.ts) grava cada lote assim:
+
+```sql
+BEGIN;
+COPY transactions (...) FROM STDIN;      -- linhas válidas do lote
+COPY import_errors (...) FROM STDIN;     -- erros do lote
+UPDATE imports SET total_rows = $3, valid_rows = $4, invalid_rows = $5
+ WHERE id = $1 AND processing_token = $2; -- checkpoint (com fencing)
+COMMIT;
+```
+
+Como os três passos são atômicos, o checkpoint **sempre** corresponde exatamente às linhas gravadas.
+Se o worker morrer no meio, o banco desfaz o lote incompleto, e a próxima tentativa pula as linhas
+já confirmadas.
+
+- **O resultado:** retomar não duplica nem perde linhas.
+- **Por que isso dispensa outras soluções:** não precisa apagar dados parciais (`DELETE`) nem de restrição única com `ON CONFLICT`, que o `COPY` não suporta.
+
+### Token de fencing
+
+O RabbitMQ garante entrega **pelo menos uma vez** (_at-least-once_), então uma mensagem pode chegar duas vezes. Os
+casos possíveis:
+
+- **Worker morreu antes do ack:** o broker reentrega a mensagem para outro worker.
+- **Worker caiu entre republicar na fila de retry e dar ack:** a mensagem fica duplicada.
+
+Para isso não corromper dados, cada _claim_ gera um `processing_token` novo, e o checkpoint só
+grava se o token no banco ainda for o da tentativa:
+
+```mermaid
+sequenceDiagram
+    participant A as tentativa A
+    participant P as PostgreSQL
+    participant B as tentativa B (entrega duplicada)
+
+    A->>P: claim, token = t1
+    A->>P: lote 1 com token t1: grava
+    B->>P: claim, token = t2 (A perdeu a posse)
+    A->>P: lote 2 com token t1: 0 linhas afetadas
+    Note over A: ProcessingSupersededError, ROLLBACK e A para sem tocar no estado
+    B->>P: retoma do checkpoint do lote 1 e conclui
+```
+
+O nome vem de sistemas distribuídos: o token é uma "cerca" que impede um processo antigo, que
+ainda acha que é dono do recurso, de escrever por cima do novo.
+
+### Publisher confirms e ordem do ack
+
+Quando uma tentativa falha, o worker:
+
+1. publica a cópia da mensagem na fila de retry ou na DLQ;
+2. **espera a confirmação do broker** (`waitForConfirms` num `ConfirmChannel`);
+3. só então dá `ack` na mensagem original.
+
+Se o worker cair entre 2 e 3, a mensagem fica **duplicada**, o que é inofensivo graças ao fencing e
+ao checkpoint. Na ordem inversa (ack antes de publicar), uma queda no meio **perderia** a mensagem.
+Entre duplicar e perder, a escolha é duplicar. Se a própria republicação falhar, o worker faz
+`nack` com `requeue` e a mensagem volta para a fila.
+
+### O que acontece quando...
+
+| Cenário                                           | Comportamento                                                                                                  |
+| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
+| A API do BC fica fora por segundos                | Nível 1 resolve: a importação nem percebe                                                                      |
+| A API do BC fica fora por minutos                 | Status `retrying`; retentativas em 5 s, 30 s e 2 min, retomando do checkpoint                                  |
+| A API do BC fica fora por horas                   | Esgota as tentativas: `failed`, com a mensagem na `imports.dlq` para reprocessar depois                        |
+| O worker morre no meio de um arquivo              | O lote em andamento sofre rollback; o RabbitMQ reentrega a mensagem; o novo claim retoma do checkpoint         |
+| O mesmo evento chega duas vezes                   | Se a importação já terminou, a cópia é ignorada; se está em andamento, o fencing impede gravação dupla         |
+| O RabbitMQ está fora quando a api recebe o upload | Publicação falha: a importação vira `failed` e a api responde `503` (ver [limitações](#limitações-conhecidas)) |
+| O RabbitMQ ainda não aceita conexões na subida    | O healthcheck `check_port_connectivity` segura api e worker até a porta AMQP estar pronta                      |
+| O Postgres cai durante o processamento            | Erro de conexão é transitório: a mensagem vai para a fila de retry                                             |
+| O arquivo tem linhas inválidas                    | Cada campo com problema vira um registro em `import_errors`; as linhas válidas são gravadas                    |
+| O arquivo é todo inválido                         | Os erros também contam para o tamanho do lote, então a memória continua limitada                               |
+| O upload passa do limite (2 GiB)                  | O stream é abortado, o arquivo parcial é apagado e a api responde `413`                                        |
+
+---
+
+## Modelo de dados
+
+```mermaid
+erDiagram
+    imports ||--o{ transactions : "tem"
+    imports ||--o{ import_errors : "tem"
+    transactions }o--o| ptax_rates : "convertida por (moeda, data)"
+
+    imports {
+        uuid id PK
+        varchar original_filename
+        text storage_key "chave no armazenamento (não exposta)"
+        bigint size_bytes
+        enum status "pending, processing, retrying, completed, failed"
+        int total_rows "checkpoint"
+        int valid_rows "checkpoint"
+        int invalid_rows "checkpoint"
+        int attempts
+        uuid processing_token "fencing (não exposto)"
+        text error_message
+        timestamptz created_at
+        timestamptz started_at
+        timestamptz finished_at
+    }
+
+    transactions {
+        bigint id PK "identity"
+        uuid import_id FK
+        int row_number "linha no arquivo"
+        varchar external_id
+        date occurred_on
+        text description
+        bigint amount_cents "moeda original"
+        char currency
+        varchar category
+        bigint amount_brl_cents "convertido"
+        numeric ptax_rate "18,8; nulo para BRL"
+        date ptax_quoted_on "dia da cotação usada"
+    }
+
+    import_errors {
+        bigint id PK "identity"
+        uuid import_id FK
+        int row_number
+        varchar field
+        text value "até 200 caracteres"
+        text reason
+    }
+
+    ptax_rates {
+        char currency PK
+        date reference_date PK "dia consultado"
+        date quoted_on "dia útil cuja PTAX vale"
+        numeric buy_rate
+        numeric sell_rate
+    }
+```
+
+Escolhas de modelagem:
+
+- **Dinheiro em `bigint` de centavos:** soma e comparação exatas, sem os problemas de `float`. `numeric` também seria exato, mas é mais lento em agregações.
+- **Taxa em `numeric(18,8)`:** exata e com precisão suficiente para o iene (`0.03374`).
+- **`GENERATED ALWAYS AS IDENTITY`:** é a forma padrão SQL de gerar ids e substitui o antigo `serial`.
+- **`row_number`:** permite apontar ao usuário a linha exata do arquivo que gerou cada transação ou erro.
+- **Índices:** `transactions` ainda não tem índices secundários **de propósito**. Na fase 5 eles entram junto com o `EXPLAIN ANALYZE` antes e depois. `import_errors` já tem `(import_id, id)`, que é o que a paginação usa.
+- **Migrações:** são geradas pelo `drizzle-kit` a partir do schema em TypeScript e aplicadas por um container `migrate` antes de api e worker subirem.
+
+---
+
+## API HTTP
+
+### `POST /imports`
+
+Recebe o CSV como **corpo bruto** `text/csv`, sem multipart. O próprio request é o stream que vai para o disco.
+
+```bash
+curl -T extrato.csv -H 'Content-Type: text/csv' 'http://localhost:3000/imports?filename=extrato.csv'
+```
+
+```json
+{
+  "id": "e765f1bf-385b-4694-b22e-c0a1cc551c6f",
+  "status": "pending",
+  "originalFilename": "extrato.csv",
+  "sizeBytes": 11788324,
+  "totalRows": 0,
+  "validRows": 0,
+  "invalidRows": 0,
+  "attempts": 0,
+  "errorMessage": null,
+  "createdAt": "2026-11-28T22:55:32.793Z",
+  "startedAt": null,
+  "finishedAt": null
+}
+```
+
+| Status | Quando                                                    |
+| ------ | --------------------------------------------------------- |
+| `202`  | Arquivo aceito; o processamento acontece em segundo plano |
+| `400`  | Arquivo vazio                                             |
+| `413`  | Arquivo acima de `MAX_UPLOAD_BYTES` (2 GiB por padrão)    |
+| `415`  | `Content-Type` diferente de `text/csv`                    |
+| `503`  | Não foi possível enfileirar (RabbitMQ indisponível)       |
+
+### `GET /imports/:id`
+
+Status e contadores. Durante o processamento, os contadores avançam a cada lote gravado.
+
+### `GET /imports/:id/errors?limit=100&cursor=0`
+
+```json
+{
+  "items": [
+    {
+      "rowNumber": 82,
+      "field": "date",
+      "value": "2024-02-30",
+      "reason": "data inválida, use YYYY-MM-DD"
+    },
+    {
+      "rowNumber": 84,
+      "field": "currency",
+      "value": "REAL",
+      "reason": "moeda não suportada (sem cotação PTAX)"
+    }
+  ],
+  "nextCursor": "2"
+}
+```
+
+A paginação é por **cursor (keyset)**: `WHERE import_id = $1 AND id > $cursor ORDER BY id LIMIT n`,
+servida pelo índice `(import_id, id)`.
+
+- **Por que não `OFFSET`:** a página 1.000 de um relatório grande faria o banco ler e descartar 100 mil linhas. Com o cursor, o índice vai direto ao ponto e o custo por página é constante.
+- **Como saber se há próxima página:** buscamos `limit + 1` registros, o que evita um `COUNT(*)`.
+
+---
+
+## Organização do código
 
 ```
-apps/api           NestJS HTTP: upload em stream, status da importação
-apps/worker        NestJS microservice (RabbitMQ): parse, validação, COPY em lotes
-packages/domain    Regras de negócio e contratos de eventos, sem framework
-packages/database  Schema Drizzle, migrações e DatabaseModule compartilhado
-scripts            Gerador de CSV sintético
+apps/
+  api/                 NestJS HTTP
+    src/imports/       controller, service, portas e adapters (Drizzle, RabbitMQ)
+    src/storage/       FileStorage: gravação do upload em stream com limite de bytes
+  worker/              NestJS microservice (RabbitMQ)
+    src/imports/       consumer, ImportProcessor (pipeline), checkpoint e COPY
+    src/exchange/      PTAX: cliente HTTP, cache em camadas, conversor BRL
+    src/messaging/     topologia de filas, retry e DLQ
+    src/common/        retry com backoff, classificação de erros
+packages/
+  domain/              regras de negócio puras, sem framework (validação, câmbio, contratos)
+  database/            schema Drizzle, migrações, DatabaseModule compartilhado
+scripts/               gerador de CSV sintético
 ```
+
+### Camadas e dependências
+
+```mermaid
+flowchart TD
+    subgraph app["apps (NestJS)"]
+        controller["controllers e consumers<br/>(entrada: HTTP, RabbitMQ)"]
+        service["serviços de aplicação<br/>ImportsService, ImportProcessor"]
+        ports["portas (classes abstratas)<br/>ImportBatchWriter, PtaxQuoteSource, ..."]
+        adapters["adapters<br/>Drizzle, pg-copy-streams, fetch, amqplib"]
+    end
+    domain["packages/domain<br/>validação, câmbio, contratos de evento<br/>zero dependência de framework"]
+
+    controller --> service
+    service --> ports
+    adapters -.->|implementa| ports
+    service --> domain
+    adapters --> domain
+```
+
+- **Domínio sem framework:** o `package.json` do `domain` só depende de `zod`, usado no contrato do evento. As regras rodam e são testadas em milissegundos, sem subir Nest nem banco. O pnpm em modo estrito garante que ninguém importe por acidente algo não declarado. Isso aconteceu duas vezes durante o desenvolvimento e o build falhou nas duas.
+- **Portas como classes abstratas:** no Nest, uma classe abstrata serve ao mesmo tempo de interface e de token de injeção (`{ provide: ImportBatchWriter, useClass: PgCopyImportBatchWriter }`). Nos testes unitários, os fakes estendem a mesma classe, sem mocks frágeis.
+- **Validação escrita à mão no caminho quente:** `validateTransactionRow` roda milhões de vezes por importação e valida e converte numa passada só. O Zod fica nas fronteiras de baixo volume: variáveis de ambiente, payload do evento e resposta da API PTAX.
+
+---
+
+## Testes
+
+```mermaid
+flowchart TB
+    e2e["Integração com RabbitMQ + Postgres reais<br/>worker Nest de verdade, API PTAX simulada por HTTP local<br/>retry, DLQ, retomada sem duplicar"]
+    int["Integração com Postgres real<br/>COPY, checkpoint, import_errors, cache PTAX, paginação"]
+    unit["Unitários (140)<br/>domínio, processador, consumer, cliente HTTP, retry, cache"]
+    e2e --- int --- unit
+```
+
+| Nível          | Ferramenta              | O que garante                                                                                              |
+| -------------- | ----------------------- | ---------------------------------------------------------------------------------------------------------- |
+| Unitário       | Vitest                  | Regras de domínio, roteamento de retry e DLQ, retomada do checkpoint, fencing, backoff, parse da API       |
+| Integração     | Testcontainers Postgres | SQL de verdade: `COPY` com aspas e quebras de linha, transação do checkpoint, cache PTAX persistido        |
+| Integração E2E | Testcontainers RabbitMQ | Mensagem passando pelas filas de retry com TTL de verdade, DLQ com headers, worker subido como em produção |
+
+Alguns testes que valem a leitura:
+
+- [`import-processor.spec.ts`](apps/worker/src/imports/import-processor.spec.ts): retomada após falha no 3º lote e entrega duplicada assumindo no meio (fencing).
+- [`retry-flow.int-spec.ts`](apps/worker/src/messaging/retry-flow.int-spec.ts): a API PTAX responde 503 duas vezes; a importação passa por duas filas de retry e conclui com as 4 linhas, sem duplicata.
+- [`exchange-rate.spec.ts`](packages/domain/src/exchange/exchange-rate.spec.ts): fim de semana, Carnaval e arredondamento exato onde `float` erraria.
+- [`csv-generator.spec.ts`](scripts/csv-generator.spec.ts): o domínio classifica cada linha gerada exatamente como o gerador marcou.
+
+**Por que Testcontainers e não mocks de banco?** Os bugs que importam aqui estão justamente na
+integração. Exemplos: o escape de aspas no `COPY`, a semântica de `NULL` no formato CSV, o
+`x-dead-letter-routing-key` devolvendo a mensagem à fila certa. Um mock só repetiria o que eu
+acho que o Postgres e o RabbitMQ fazem.
+
+---
+
+## CI e Docker
+
+**GitHub Actions** ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) roda três jobs em paralelo a cada push:
+
+1. **Qualidade:** Biome com `--error-on-warnings` (anotações no PR), `typecheck`, testes unitários e build.
+2. **Integração:** Testcontainers, usando o Docker que já vem no runner.
+3. **Docker:** `docker compose build` das imagens.
+
+**Dockerfile multi-stage** com três alvos (`api`, `worker`, `migrate`):
+
+- **Cache de dependências:** `pnpm fetch` baixa as dependências só a partir do lockfile. Essa camada fica em cache enquanto o lockfile não muda, mesmo com o código mudando.
+- **Imagens enxutas:** `pnpm deploy --prod` gera, para cada app, uma pasta só com as dependências de produção dele.
+- **Segurança:** os containers rodam como o usuário `node`, sem root.
+
+**Compose**:
+
+- **Ordem de subida:** `migrate` roda antes de api e worker (`service_completed_successfully`).
+- **Healthchecks reais:** `pg_isready` no Postgres e `check_port_connectivity` no RabbitMQ.
+- **Arquivos:** um volume compartilhado guarda os uploads.
+
+---
+
+## Decisões técnicas
+
+Cada decisão com as alternativas consideradas e o motivo da escolha.
+
+| Decisão                                                       | Alternativas                                                     | Por quê                                                                                                                      |
+| ------------------------------------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| Upload como corpo bruto `text/csv`                            | multipart (multer)                                               | O request já é o stream; sem dependência e sem buffer intermediário. Multipart só faz sentido com vários campos              |
+| `COPY FROM STDIN` em lotes                                    | `INSERT` em lote, `COPY` único                                   | Ordem de grandeza mais rápido que `INSERT`; lotes dão progresso, transações curtas e retomada                                |
+| Checkpoint na mesma transação do lote                         | `DELETE` dos parciais, `ON CONFLICT`                             | Retomada exata sem apagar nada; `COPY` não suporta `ON CONFLICT`; `DELETE` precisaria de índice e varreria milhões de linhas |
+| Token de fencing                                              | lock pessimista, lease com expiração                             | Simples, sem relógio nem heartbeat; protege contra entrega duplicada do RabbitMQ                                             |
+| Fila de retry por nível com TTL                               | plugin delayed-message, TTL por mensagem, `setTimeout` no worker | Recurso nativo do RabbitMQ; sem head-of-line blocking; o worker não fica parado esperando                                    |
+| DLQ só para falha transitória esgotada                        | DLQ para toda falha                                              | A DLQ é para o que pode ser reprocessado; falha permanente já está explicada no status                                       |
+| PTAX por janela com cache persistente                         | uma requisição por dia, cache só em memória                      | 49 requisições em vez de ~5 mil; cotação publicada é imutável, então o cache nunca invalida                                  |
+| Dinheiro em centavos `bigint` e conversão com `BigInt`        | `float`, `numeric` em tudo                                       | Exato e rápido; `float` erra centavos                                                                                        |
+| Validação escrita à mão no caminho quente, Zod nas fronteiras | Zod em tudo, TypeBox                                             | Validação e conversão numa passada, sem alocação extra por linha; Zod onde o volume é baixo e a clareza importa              |
+| Monorepo com pnpm workspaces                                  | modo monorepo do Nest CLI                                        | `node_modules` estrito prova que o domínio não depende de framework; cada pacote declara o que usa                           |
+| Drizzle + SQL puro                                            | TypeORM, Prisma                                                  | Schema tipado e migrações geradas; SQL puro onde o desempenho importa (`COPY`, agregações)                                   |
+| Vitest e Biome                                                | Jest, ESLint + Prettier                                          | Mais rápidos, menos configuração; o Vite 8 (Oxc) suporta os decorators com metadados que o Nest usa                          |
+
+---
+
+## Perguntas de entrevista
+
+<details>
+<summary><b>Como você garante que a memória não cresce com o tamanho do arquivo?</b></summary>
+
+Tudo é stream com backpressure. No upload, `pipeline(request, contador, arquivo)` deixa de ler o
+socket quando o disco não acompanha. No worker, o `for await` sobre o parser só pede a próxima
+linha depois que o lote anterior foi gravado (`await flush`), e isso propaga a pausa até a leitura do
+disco. O máximo em memória é um lote (`COPY_BATCH_SIZE`, padrão 10.000). Erros também contam para o
+lote, então nem um arquivo 100% inválido acumula. Veja [streaming](#streaming-e-memória-constante).
+</details>
+
+<details>
+<summary><b>Por que COPY e não INSERT? E por que em lotes?</b></summary>
+
+O `INSERT` tem custo fixo por comando (parse, planejamento, ida e volta). O `COPY` recebe um fluxo
+contínuo. Lotes porque um `COPY` único seria uma transação de minutos, sem progresso visível, que
+se perderia inteira numa falha. Com lotes, cada um é uma transação curta com seu checkpoint.
+</details>
+
+<details>
+<summary><b>O que acontece se o worker morrer no meio de uma importação?</b></summary>
+
+O lote em andamento estava numa transação aberta, então o Postgres desfaz. A mensagem não teve ack,
+então o RabbitMQ a reentrega quando a conexão do worker cai. O próximo worker faz o _claim_, recebe
+o checkpoint (o total de linhas confirmadas) e pula essas linhas do arquivo. Nada se perde e nada
+duplica.
+</details>
+
+<details>
+<summary><b>RabbitMQ entrega "pelo menos uma vez". Como você lida com mensagens duplicadas?</b></summary>
+
+Duas proteções. Se a importação já está `completed` ou `failed`, o _claim_ não a assume e o evento
+é ignorado. Se está em andamento, cada claim gera um `processing_token` novo, e o checkpoint só
+grava `WHERE processing_token = <meu token>`. A tentativa antiga recebe 0 linhas afetadas, faz
+rollback e para. Isso é _fencing_. Veja [token de fencing](#token-de-fencing).
+</details>
+
+<details>
+<summary><b>Como funciona o retry com atraso no RabbitMQ, se ele não tem "delay" nativo?</b></summary>
+
+Com TTL e dead-letter. A mensagem que falhou é publicada numa fila sem consumidor, com
+`x-message-ttl`. Quando o tempo expira, o RabbitMQ manda a mensagem para o `x-dead-letter-exchange`
+(o exchange padrão) com a routing key da fila principal, e ela volta a ser consumida. Uso uma fila por
+nível de atraso porque, com TTL por mensagem numa fila só, uma mensagem longa na frente bloqueia as
+curtas atrás.
+</details>
+
+<details>
+<summary><b>Por que dar ack só depois de publicar na fila de retry?</b></summary>
+
+Se der ack antes e o worker cair, a mensagem some. Publicando antes (e esperando o _publisher
+confirm_), o pior caso é ela existir duas vezes, o que o fencing torna inofensivo. Entre perder e
+duplicar, escolho duplicar e tornar o processamento idempotente.
+</details>
+
+<details>
+<summary><b>Como você diferencia um erro que vale retentar de um que não vale?</b></summary>
+
+[`isTransientError`](apps/worker/src/common/transient-error.ts): `PtaxUnavailableError`, erros de rede do Node e
+SQLSTATEs de conexão e concorrência do Postgres são transitórios. Erro no conteúdo do arquivo é
+permanente: reprocessar daria o mesmo resultado. No cliente HTTP, 5xx, 429 e timeout são repetidos e
+4xx não. Veja a [tabela](#transitório-ou-permanente).
+</details>
+
+<details>
+<summary><b>Como você reduziu o número de chamadas à API do Banco Central?</b></summary>
+
+Três camadas de cache (memória, Postgres e API) e busca por janela. Uma falta busca ~130 dias numa
+requisição e resolve todos de uma vez, inclusive fins de semana. Como uma PTAX publicada nunca muda,
+o cache no banco nunca precisa ser invalidado e é compartilhado por todos os workers. No teste real,
+1M de linhas com 7 moedas em 2 anos custou 49 requisições.
+</details>
+
+<details>
+<summary><b>E se a transação for de um sábado? E de hoje?</b></summary>
+
+Sábado usa a PTAX de sexta (o último dia útil anterior), e a transação guarda `ptax_quoted_on` para
+deixar isso explícito. A PTAX de hoje ainda não fechou, então a linha é marcada como inválida com
+"cotação PTAX indisponível". Não chamamos a API para datas a partir de hoje.
+</details>
+
+<details>
+<summary><b>Por que guardar dinheiro em centavos inteiros?</b></summary>
+
+`float` não representa decimais com exatidão: `0.29 * 100` dá `28.999999999999996`. Em centavos
+inteiros, soma e comparação são exatas. Na conversão de câmbio uso `BigInt` para a multiplicação, com
+arredondamento _half-up_ explícito.
+</details>
+
+<details>
+<summary><b>Por que paginação por cursor e não OFFSET?</b></summary>
+
+`OFFSET 100000` faz o banco ler e descartar 100 mil linhas. Com `WHERE id > cursor ORDER BY id LIMIT n` e um índice
+`(import_id, id)`, cada página custa o mesmo. Busco `limit + 1` para saber se há próxima página
+sem `COUNT(*)`.
+</details>
+
+<details>
+<summary><b>Como o domínio fica independente do NestJS?</b></summary>
+
+`packages/domain` é TypeScript puro, sem `@nestjs/*` no `package.json`, e o pnpm estrito barra
+imports não declarados. Os apps dependem do domínio, nunca o contrário. As portas são classes abstratas
+nos apps e os adapters (Drizzle, `pg-copy-streams`, `fetch`) as implementam.
+</details>
+
+<details>
+<summary><b>O que você faria diferente em produção?</b></summary>
+
+Veja [limitações conhecidas](#limitações-conhecidas): outbox transacional na api, S3 no lugar do
+volume, ferramenta de reprocessamento da DLQ, métricas e tracing, e migrações em etapas
+(expand/contract) para não travar tabelas grandes.
+</details>
+
+---
+
+## Limitações conhecidas
+
+Coisas que eu sei que existem e como resolveria:
+
+- **Janela entre gravar e publicar na api.** Se o RabbitMQ cair entre o `INSERT` da importação e
+  a publicação do evento, a importação é marcada `failed` e a api responde `503`. A solução
+  completa é um **outbox transacional**: gravar o evento numa tabela na mesma transação e ter um
+  processo que o publica.
+- **Reprocessar a DLQ é manual.** Hoje a mensagem fica parada em `imports.dlq` para análise. O
+  próximo passo é um comando que mova as mensagens de volta para a fila principal e volte a
+  importação para `pending`.
+- **Volume local em vez de object storage.** Funciona com vários workers numa mesma máquina. Em
+  vários hosts, trocar `FileStorage` e `ImportFileReader` por S3 (as portas já existem para isso).
+- **Leitura e gravação não se sobrepõem.** O worker espera o `COPY` de um lote terminar antes de
+  ler o próximo, então nenhum dos dois processos chega a 100% de CPU. Um _double buffering_
+  (parsear o lote N+1 enquanto o N grava) deve aumentar a vazão. Isso será medido na fase 6.
+- **Sem limite de erros armazenados.** Um arquivo de 5M de linhas inválidas gera 5M de registros em
+  `import_errors`. Um teto configurável (mantendo a contagem exata) seria prudente.
+- **Migrações diretas.** `ADD COLUMN ... NOT NULL` em tabela grande trava a tabela. Em produção,
+  faria em etapas (expand/contract): coluna nula, backfill em lotes e só depois `NOT NULL`.
+- **Observabilidade.** Só há logs. Faltam métricas (linhas/s, latência da PTAX, profundidade das
+  filas) e tracing entre api e worker.
+
+---
+
+## Roadmap
+
+| Fase | Entrega                                                                                         | Status    |
+| ---- | ----------------------------------------------------------------------------------------------- | --------- |
+| 1    | Upload em stream, evento, worker com `COPY` em lotes, Docker Compose, testes                    | Concluída |
+| 2    | GitHub Actions, gerador de CSV sintético determinístico                                         | Concluída |
+| 3    | Cotação PTAX com timeout, retry e cache em três camadas                                         | Concluída |
+| 4    | Retry com backoff na fila, DLQ, checkpoint transacional, fencing, relatório de erros            | Concluída |
+| 5    | Relatórios consolidados, exportação CSV em stream, `EXPLAIN ANALYZE` antes e depois dos índices | Próxima   |
+| 6    | Benchmark de 1M e 5M de linhas: tempo, linhas/s e pico de memória do worker                     | Planejada |
+
+---
+
+## Glossário
+
+| Termo                    | Significado                                                                             |
+| ------------------------ | --------------------------------------------------------------------------------------- |
+| **PTAX**                 | Taxa de câmbio de referência do Banco Central, publicada por dia útil                   |
+| **Stream**               | Processar dados em pedaços conforme chegam, em vez de carregar tudo antes               |
+| **Backpressure**         | Mecanismo pelo qual a etapa lenta faz a rápida esperar, limitando a memória             |
+| **COPY**                 | Comando do PostgreSQL para carga em massa a partir de um fluxo de dados                 |
+| **Ack / Nack**           | Confirmação (ou recusa) de que uma mensagem foi tratada; sem ack, o RabbitMQ reentrega  |
+| **At-least-once**        | Garantia de entrega em que uma mensagem pode chegar mais de uma vez, mas nunca se perde |
+| **Idempotência**         | Processar a mesma coisa duas vezes tem o mesmo efeito que processar uma                 |
+| **DLQ**                  | _Dead letter queue_: fila para mensagens que não puderam ser processadas                |
+| **TTL**                  | _Time to live_: tempo após o qual uma mensagem expira                                   |
+| **Dead-letter exchange** | Para onde o RabbitMQ manda uma mensagem expirada ou rejeitada                           |
+| **Publisher confirm**    | Confirmação do broker de que uma mensagem publicada foi aceita                          |
+| **Backoff exponencial**  | Esperar cada vez mais entre tentativas (500 ms, 1 s, 2 s...)                            |
+| **Jitter**               | Aleatoriedade na espera para que clientes não tentem todos ao mesmo tempo               |
+| **Checkpoint**           | Marca do último ponto confirmado, de onde uma retentativa recomeça                      |
+| **Fencing token**        | Identificador que impede um processo antigo de escrever depois que outro assumiu        |
+| **Keyset pagination**    | Paginação por "depois do último id visto", em vez de pular N linhas                     |
+| **Testcontainers**       | Biblioteca que sobe containers reais (Postgres, RabbitMQ) durante os testes             |
