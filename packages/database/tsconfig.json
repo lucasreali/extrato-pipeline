@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "types": ["node"],
+    "paths": { "@extrato/*": ["../*/src"] }
+  },
+  "include": ["src", "drizzle.config.ts"]
+}
