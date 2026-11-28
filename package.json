@@ -11,11 +11,11 @@
     "typecheck": "pnpm -r typecheck && tsc -p scripts",
     "lint": "biome check --error-on-warnings .",
     "format": "biome check --write .",
-    "ci": "biome ci --error-on-warnings .",
     "test": "vitest run --project unit",
     "test:integration": "vitest run --project integration",
     "db:generate": "pnpm --filter @extrato/database db:generate",
-    "generate:csv": "node scripts/generate-csv.mts"
+    "generate:csv": "node scripts/generate-csv.mts",
+    "lint:ci": "biome ci --error-on-warnings --reporter=github ."
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
