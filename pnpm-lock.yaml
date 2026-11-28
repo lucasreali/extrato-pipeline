@@ -274,6 +274,9 @@ importers:
       '@testcontainers/postgresql':
         specifier: ^12.2.2
         version: 12.2.2(bare-buffer@3.7.3)(supports-color@8.1.1)
+      '@testcontainers/rabbitmq':
+        specifier: ^12.2.2
+        version: 12.2.2(bare-buffer@3.7.3)(supports-color@8.1.1)
       '@types/pg':
         specifier: ^8.23.1
         version: 8.23.1
@@ -1102,6 +1105,9 @@ packages:
 
   '@testcontainers/postgresql@12.2.2':
     resolution: {integrity: sha512-ePhFeUswU6aHJ1HETznfnVKuR0KYtGkMfqE1DTltgSt21WokXFby/I+c7g/fPXSE9sfxfE+GtyoUeohejpVcSA==}
+
+  '@testcontainers/rabbitmq@12.2.2':
+    resolution: {integrity: sha512-y8bYurpByZUFfkjkpClvMa5nruio0PMyr0CpVsgFaWhNCUPuERUrqL+la2BIFE6+buyYq/sXNUn38K6rPby+2w==}
 
   '@tokenizer/inflate@0.6.1':
     resolution: {integrity: sha512-EuqSyHdOXN61cc5/rsW6uUn1TJZJGZr56jlkUbsLwVJ6uHgvwQyFkYfOCf+zzPFAYjftPk1WeJnEhpLVvzbm1A==}
@@ -2932,6 +2938,15 @@ snapshots:
   '@standard-schema/spec@1.1.0': {}
 
   '@testcontainers/postgresql@12.2.2(bare-buffer@3.7.3)(supports-color@8.1.1)':
+    dependencies:
+      testcontainers: 12.2.2(bare-buffer@3.7.3)(supports-color@8.1.1)
+    transitivePeerDependencies:
+      - bare-abort-controller
+      - bare-buffer
+      - react-native-b4a
+      - supports-color
+
+  '@testcontainers/rabbitmq@12.2.2(bare-buffer@3.7.3)(supports-color@8.1.1)':
     dependencies:
       testcontainers: 12.2.2(bare-buffer@3.7.3)(supports-color@8.1.1)
     transitivePeerDependencies:

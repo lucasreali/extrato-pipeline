@@ -15,6 +15,13 @@
       "when": 1795907840704,
       "tag": "0001_ptax",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1795909452812,
+      "tag": "0002_resilience",
+      "breakpoints": true
     }
   ]
 }

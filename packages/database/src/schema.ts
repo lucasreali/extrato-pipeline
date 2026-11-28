@@ -3,6 +3,7 @@ import {
   bigint,
   char,
   date,
+  index,
   integer,
   numeric,
   pgEnum,
@@ -26,6 +27,13 @@ export const imports = pgTable('imports', {
   validRows: integer('valid_rows').notNull().default(0),
   invalidRows: integer('invalid_rows').notNull().default(0),
   errorMessage: text('error_message'),
+  /** Quantas vezes o processamento foi iniciado (1 + retentativas). */
+  attempts: integer('attempts').notNull().default(0),
+  /**
+   * Token de fencing da tentativa atual: o checkpoint só é gravado se o token ainda
+   * for o da tentativa. Uma entrega duplicada que assuma a importação invalida a anterior.
+   */
+  processingToken: uuid('processing_token'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   startedAt: timestamp('started_at', { withTimezone: true }),
   finishedAt: timestamp('finished_at', { withTimezone: true }),
@@ -56,6 +64,25 @@ export const transactions = pgTable('transactions', {
   /** Dia da cotação usada; difere de `occurred_on` em fins de semana e feriados. */
   ptaxQuotedOn: date('ptax_quoted_on', { mode: 'string' }),
 });
+
+/** Uma linha por campo inválido: uma linha do CSV com 3 problemas gera 3 registros. */
+export const importErrors = pgTable(
+  'import_errors',
+  {
+    id: bigint('id', { mode: 'number' }).primaryKey().generatedAlwaysAsIdentity(),
+    importId: uuid('import_id')
+      .notNull()
+      .references(() => imports.id, { onDelete: 'cascade' }),
+    rowNumber: integer('row_number').notNull(),
+    field: varchar('field', { length: 32 }).notNull(),
+    value: text('value').notNull(),
+    reason: text('reason').notNull(),
+  },
+  // Paginação por cursor (keyset) do relatório de erros de uma importação.
+  (table) => [index('import_errors_import_id_id_idx').on(table.importId, table.id)],
+);
+
+export type ImportErrorRow = typeof importErrors.$inferSelect;
 
 /**
  * Cache persistente da PTAX: "a cotação aplicável em `reference_date` é a publicada em
