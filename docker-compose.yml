@@ -1,0 +1,76 @@
+name: extrato-pipeline
+
+x-app-env: &app-env
+  DATABASE_URL: postgres://extrato:extrato@postgres:5432/extrato
+  RABBITMQ_URL: amqp://extrato:extrato@rabbitmq:5672
+  IMPORTS_QUEUE: imports
+  UPLOAD_DIR: /data/uploads
+
+services:
+  postgres:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: extrato
+      POSTGRES_PASSWORD: extrato
+      POSTGRES_DB: extrato
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U extrato -d extrato"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  rabbitmq:
+    image: rabbitmq:4-management-alpine
+    environment:
+      # O usuário padrão "guest" só aceita conexões de localhost.
+      RABBITMQ_DEFAULT_USER: extrato
+      RABBITMQ_DEFAULT_PASS: extrato
+    ports:
+      - "5672:5672"
+      - "15672:15672" # painel de gerenciamento
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 10s
+      retries: 30
+
+  migrate:
+    build: { context: ., target: migrate }
+    environment:
+      DATABASE_URL: postgres://extrato:extrato@postgres:5432/extrato
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  api:
+    build: { context: ., target: api }
+    environment:
+      <<: *app-env
+      PORT: 3000
+    ports:
+      - "${API_PORT:-3000}:3000"
+    volumes:
+      - uploads:/data/uploads
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      rabbitmq: { condition: service_healthy }
+    restart: unless-stopped
+
+  worker:
+    build: { context: ., target: worker }
+    environment:
+      <<: *app-env
+      COPY_BATCH_SIZE: 10000
+    volumes:
+      - uploads:/data/uploads
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      rabbitmq: { condition: service_healthy }
+    restart: unless-stopped
+
+volumes:
+  postgres-data:
+  uploads:
