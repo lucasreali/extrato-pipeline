@@ -21,7 +21,13 @@
     "pg": "^8.23.1"
   },
   "devDependencies": {
+    "@nestjs/common": "^12.6.3",
     "@types/pg": "^8.23.1",
-    "drizzle-kit": "^0.31.11"
+    "drizzle-kit": "^0.31.11",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
+  },
+  "peerDependencies": {
+    "@nestjs/common": "^12.0.0"
   }
 }
