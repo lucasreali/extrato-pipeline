@@ -1,4 +1,7 @@
 export * from './events/import-requested.event';
+export * from './exchange/currency';
+export * from './exchange/exchange-rate';
+export * from './exchange/iso-date';
 export * from './import/import-status';
 export * from './transaction/amount';
 export * from './transaction/calendar-date';

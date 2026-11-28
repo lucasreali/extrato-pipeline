@@ -1,3 +1,4 @@
+import { isSupportedCurrency } from '../exchange/currency';
 import { parseAmountToCents } from './amount';
 import { isValidIsoDate } from './calendar-date';
 import { type RawTransactionRow, type Transaction, type TransactionCsvColumn } from './transaction';
@@ -5,8 +6,6 @@ import { type RawTransactionRow, type Transaction, type TransactionCsvColumn } f
 export const MAX_EXTERNAL_ID_LENGTH = 64;
 export const MAX_DESCRIPTION_LENGTH = 500;
 export const MAX_CATEGORY_LENGTH = 64;
-
-const CURRENCY_PATTERN = /^[A-Z]{3}$/;
 
 export interface FieldError {
   field: TransactionCsvColumn;
@@ -66,11 +65,11 @@ export function validateTransactionRow(row: RawTransactionRow): RowValidationRes
   }
 
   const currency = row.currency?.trim().toUpperCase() ?? '';
-  if (!CURRENCY_PATTERN.test(currency)) {
+  if (!isSupportedCurrency(currency)) {
     errors.push({
       field: 'currency',
       value: currency,
-      reason: 'código de moeda ISO 4217 inválido',
+      reason: 'moeda não suportada (sem cotação PTAX)',
     });
   }
 

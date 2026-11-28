@@ -11,7 +11,7 @@ describe('parseAmountToCents', () => {
     ['-0', 0],
     ['  42.00 ', 4200],
     ['9999999999999.99', 999999999999999],
-  ])('converte %p para %p centavos', (raw, expected) => {
+  ])('converte %s para %s centavos', (raw, expected) => {
     expect(parseAmountToCents(raw)).toBe(expected);
   });
 
@@ -21,7 +21,7 @@ describe('parseAmountToCents', () => {
   });
 
   it.each(['', 'abc', '1,234.56', '1.234', '12.', '.50', '+10', '1e3', '10000000000000.00'])(
-    'rejeita %p',
+    'rejeita %s',
     (raw) => {
       expect(parseAmountToCents(raw)).toBeNull();
     },
