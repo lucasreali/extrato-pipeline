@@ -15,8 +15,8 @@ HTTP até o `COPY` do banco.
 O projeto foi feito para estudo e portfólio. Este README explica **como** o sistema funciona e
 **por que** cada decisão foi tomada, para servir de material de revisão.
 
-> **Status:** fases 1 a 4 concluídas (pipeline, CI, PTAX e resiliência). As fases 5
-> (relatórios e otimização de queries) e 6 (benchmark) estão em andamento. Veja o
+> **Status:** fases 1 a 5 concluídas (pipeline, CI, PTAX, resiliência, relatórios e otimização
+> de queries). A fase 6 (benchmark de memória e vazão) está em andamento. Veja o
 > [roadmap](#roadmap).
 
 ---
@@ -31,6 +31,8 @@ O projeto foi feito para estudo e portfólio. Este README explica **como** o sis
 - [Ciclo de vida de uma importação](#ciclo-de-vida-de-uma-importação)
 - [Cotação PTAX](#cotação-ptax)
 - [Resiliência](#resiliência)
+- [Relatórios](#relatórios)
+- [Otimização de queries](#otimização-de-queries)
 - [Modelo de dados](#modelo-de-dados)
 - [API HTTP](#api-http)
 - [Organização do código](#organização-do-código)
@@ -46,16 +48,16 @@ O projeto foi feito para estudo e portfólio. Este README explica **como** o sis
 
 ## O que este projeto demonstra
 
-| Requisito                           | Onde está                                                                                                                                      |
-| ----------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| Node.js + NestJS com microsserviços | `apps/api` (HTTP) e `apps/worker` (microsserviço RabbitMQ), dois processos independentes                                                       |
-| RabbitMQ e processamento assíncrono | Evento `import.requested`, ack manual, [filas de retry com atraso e DLQ](#retry-em-dois-níveis)                                                |
-| Grandes volumes com streaming       | Upload direto para o disco e leitura linha a linha com backpressure: [memória constante](#streaming-e-memória-constante)                       |
-| PostgreSQL e desempenho             | `COPY FROM STDIN` em lotes, [checkpoint transacional](#checkpoint-transacional), paginação keyset (otimização com `EXPLAIN ANALYZE` na fase 5) |
-| Integração de APIs                  | [Cliente da API PTAX](#cotação-ptax) com timeout, retry com backoff e jitter, validação de resposta e cache em três camadas                    |
-| Clean Code e arquitetura            | Domínio sem framework, portas e adapters, [decisões registradas](#decisões-técnicas)                                                           |
-| Testes                              | 140 testes unitários (Vitest) e testes de integração com Postgres e RabbitMQ reais (Testcontainers)                                            |
-| Git, Docker e CI                    | Commits pequenos e descritivos, Docker multi-stage, `docker compose up` sobe tudo, GitHub Actions a cada push                                  |
+| Requisito                           | Onde está                                                                                                                                                                                                         |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Node.js + NestJS com microsserviços | `apps/api` (HTTP) e `apps/worker` (microsserviço RabbitMQ), dois processos independentes                                                                                                                          |
+| RabbitMQ e processamento assíncrono | Evento `import.requested`, ack manual, [filas de retry com atraso e DLQ](#retry-em-dois-níveis)                                                                                                                   |
+| Grandes volumes com streaming       | Upload direto para o disco e leitura linha a linha com backpressure: [memória constante](#streaming-e-memória-constante)                                                                                          |
+| PostgreSQL e desempenho             | `COPY FROM STDIN` em lotes, [checkpoint transacional](#checkpoint-transacional), `GROUPING SETS`, `COPY TO STDOUT` em stream, paginação keyset e [índice escolhido por `EXPLAIN ANALYZE`](#otimização-de-queries) |
+| Integração de APIs                  | [Cliente da API PTAX](#cotação-ptax) com timeout, retry com backoff e jitter, validação de resposta e cache em três camadas                                                                                       |
+| Clean Code e arquitetura            | Domínio sem framework, portas e adapters, [decisões registradas](#decisões-técnicas)                                                                                                                              |
+| Testes                              | 147 testes unitários (Vitest) e testes de integração com Postgres e RabbitMQ reais (Testcontainers)                                                                                                               |
+| Git, Docker e CI                    | Commits pequenos e descritivos, Docker multi-stage, `docker compose up` sobe tudo, GitHub Actions a cada push                                                                                                     |
 
 ---
 
@@ -144,6 +146,7 @@ docker compose up -d worker
 | `pnpm build`            | Compila os pacotes na ordem das dependências (`tsc -b`)                       |
 | `pnpm db:generate`      | Gera uma migração a partir do schema Drizzle                                  |
 | `pnpm generate:csv`     | Gera CSV sintético (`--rows`, `--seed`, `--foreign-ratio`, `--invalid-ratio`) |
+| `pnpm explain:report`   | Mede a consulta do relatório com `EXPLAIN ANALYZE` em 3 cenários de índice    |
 
 ---
 
@@ -155,7 +158,7 @@ flowchart LR
 
     subgraph api["apps/api (NestJS HTTP)"]
         upload["POST /imports<br/>upload em stream"]
-        status["GET /imports/:id<br/>GET /imports/:id/errors"]
+        status["GET /imports/:id<br/>/errors, /report, /report.csv"]
     end
 
     subgraph worker["apps/worker (NestJS microservice)"]
@@ -520,6 +523,120 @@ Entre duplicar e perder, a escolha é duplicar. Se a própria republicação fal
 
 ---
 
+## Relatórios
+
+Depois que uma importação termina, dois relatórios ficam disponíveis. Antes disso a api responde
+`409`, porque os totais de uma importação em andamento ainda vão mudar e o relatório seria
+enganoso.
+
+### Consolidado em JSON: uma passada com `GROUPING SETS`
+
+`GET /imports/:id/report` devolve os totais em reais (créditos, débitos e saldo) por mês, por
+categoria, por moeda e no geral. Em vez de quatro consultas, uma só calcula os quatro
+agrupamentos ([`report-queries.ts`](apps/api/src/imports/reports/adapters/report-queries.ts)):
+
+```sql
+SELECT GROUPING(month) AS without_month, GROUPING(category) AS without_category, ...,
+       count(*),
+       sum(amount_brl_cents) FILTER (WHERE amount_brl_cents > 0) AS credits,
+       sum(amount_brl_cents) FILTER (WHERE amount_brl_cents < 0) AS debits,
+       sum(amount_brl_cents) AS net
+FROM (SELECT date_trunc('month', occurred_on) AS month, category, currency, ...
+      FROM transactions WHERE import_id = $1) t
+GROUP BY GROUPING SETS ((month), (category), (currency), ())
+```
+
+- **`GROUPING SETS`:** o Postgres lê as linhas **uma vez** e mantém uma tabela hash por agrupamento. No plano isso aparece como `MixedAggregate`. O conjunto vazio `()` é o total geral.
+- **`GROUPING(coluna)`:** retorna `1` quando a coluna não faz parte do agrupamento daquela linha. É assim que o código separa as linhas do resultado em mês, categoria, moeda e total.
+- **`FILTER (WHERE ...)`:** soma créditos e débitos na mesma passada, sem `CASE WHEN` nem subconsultas.
+- **Números grandes:** somas de `bigint` chegam do driver `pg` como texto, para não perder precisão. O código só converte para `number` se o valor couber em `Number.MAX_SAFE_INTEGER`; senão lança erro.
+
+### Detalhado em CSV: `COPY ... TO STDOUT` direto para a resposta
+
+`GET /imports/:id/report.csv` traz uma linha por mês × categoria × moeda, com valores em reais
+com 2 casas, pronta para planilha. O caminho dos dados:
+
+```mermaid
+flowchart LR
+    pg[("PostgreSQL<br/>COPY (SELECT ...) TO STDOUT")] -->|pg-copy-streams| api["api<br/>pipeline(copyStream, response)"]
+    api -->|"Transfer-Encoding: chunked"| client([cliente])
+```
+
+- **Memória na api:** nada é montado nela. O Postgres gera o CSV (com cabeçalho, aspas e `NULL` corretos) e os bytes passam pela api em stream, com backpressure se o cliente for lento.
+- **Ordem das validações:** a importação é validada **antes** do primeiro byte (404 e 409). Depois que os cabeçalhos HTTP saem, um erro só pode interromper a conexão.
+- **Cliente que desconecta no meio:** o `pipeline` falha, o `COPY` fica pela metade e a conexão é **descartada** (`client.release(erro)`), em vez de voltar ao pool num estado incerto.
+- **`COPY` não aceita parâmetros (`$1`):** o id entra como literal escapado pelo driver (`client.escapeLiteral`), além de já chegar validado como UUID. Um teste de integração tenta `x' OR '1'='1` e confirma que vira apenas um UUID inválido.
+
+---
+
+## Otimização de queries
+
+A pergunta: **qual índice a tabela `transactions` precisa para o relatório?** A resposta veio
+da medição, e não foi o índice mais completo.
+
+### Método
+
+[`scripts/explain-report.mts`](scripts/explain-report.mts) (`pnpm explain:report`) mede a consulta exata do relatório JSON, importada do
+mesmo módulo que a api usa:
+
+- **Isolamento:** cada cenário roda numa transação terminada em `ROLLBACK`. O índice em teste existe só durante a medição.
+- **Preparação:** antes de medir, `VACUUM (ANALYZE)` atualiza as estatísticas do planner e o mapa de visibilidade, que o index-only scan precisa.
+- **Repetição:** uma execução de aquecimento e depois 5 com `EXPLAIN (ANALYZE, BUFFERS)`. O tempo reportado é a mediana.
+- **Métrica principal: buffers.** As medições foram feitas com a máquina sob carga variável (load average entre 20 e 40, de outros processos), então os tempos oscilam bastante. O número de páginas (blocos de 8 KB) que o Postgres precisou ler não depende disso.
+
+Os planos completos estão em [`docs/explain/`](docs/explain/).
+
+### Resultado: relatório de uma importação de 1M de linhas
+
+| Cenário                                                      | Leitura          | Páginas lidas (7M de linhas na tabela) | Páginas lidas (13M) | Tempo (13M) | Tamanho do índice (13M) |
+| ------------------------------------------------------------ | ---------------- | -------------------------------------: | ------------------: | ----------: | ----------------------: |
+| Sem índice                                                   | Seq Scan         |                                119.533 |             221.672 |    2.101 ms |                       — |
+| B-tree `(import_id)`                                         | Bitmap Heap Scan |                                 17.882 |              17.882 |      523 ms |                   87 MB |
+| Cobertura `(import_id, occurred_on) INCLUDE (category, ...)` | Index Only Scan  |                                 10.097 |              10.097 |      731 ms |                  885 MB |
+
+Como ler a tabela:
+
+- **Sem índice, o custo cresce com o total de linhas de todas as importações.** Com 13M de linhas, o Postgres leu a tabela inteira e descartou 12 milhões (`Rows Removed by Filter: 12010009`) para ficar com o 1M que interessa. Com o dobro de importações, o relatório leva o dobro do tempo.
+- **Com o B-tree, o custo só depende do tamanho da importação consultada.** As 17.882 páginas ficaram iguais nos dois tamanhos de tabela. O `COPY` grava as linhas de uma importação em sequência, então elas ficam fisicamente juntas: o bitmap scan lê ~17 mil páginas contíguas.
+- **O índice de cobertura lê menos páginas (index-only, `Heap Fetches: 0`), mas não compensa.** Ele ocupa **885 MB**, dez vezes o B-tree e quase o tamanho dos dados. No tempo de leitura ganha pouco e, sob carga, chegou a ser mais lento que o B-tree.
+
+Onde o tempo é gasto, no plano com 7M de linhas:
+
+| Cenário              | Encontrar as linhas | Agregar (`MixedAggregate`) |    Total |
+| -------------------- | ------------------: | -------------------------: | -------: |
+| Sem índice           |              656 ms |                    ~410 ms | 1.066 ms |
+| B-tree `(import_id)` |              359 ms |                    ~460 ms |   822 ms |
+| Cobertura            |              295 ms |                    ~520 ms |   818 ms |
+
+Depois que o índice resolve o "encontrar as linhas", o custo dominante passa a ser **agregar 1M
+de linhas**, e nenhum índice reduz isso. Melhorar a leitura além do B-tree tem retorno pequeno.
+
+### O custo do outro lado: índice encarece a escrita
+
+Cada linha gravada por `COPY` também precisa entrar em cada índice da tabela. Importando o mesmo
+arquivo de 1M de linhas, alternando os cenários em duas rodadas:
+
+| Índices em `transactions` | Rodada 1 | Rodada 2 | Custo na ingestão |
+| ------------------------- | -------: | -------: | ----------------: |
+| Nenhum                    |   17,5 s |   17,5 s |                 — |
+| B-tree `(import_id)`      |   17,4 s |   17,9 s |               ~1% |
+| Cobertura                 |   20,7 s |   23,1 s |              ~25% |
+
+### Decisão
+
+Fica **só o B-tree `(import_id)`**
+([migração `0003`](packages/database/drizzle/0003_transactions_import_id_idx.sql)):
+
+- **Escala:** o relatório passa a escalar com o tamanho da importação, e não com o da tabela.
+- **Escrita:** custa ~1% no `COPY`, contra ~25% do índice de cobertura.
+- **Delete em cascata:** também atende o `ON DELETE CASCADE` de `imports`. Sem índice na chave estrangeira, apagar uma importação varreria a tabela inteira.
+
+Se o relatório precisasse ser mais rápido, o próximo passo não seria outro índice, e sim **não
+recalcular**: uma importação concluída é imutável, então o resumo pode ser calculado uma vez, no fim
+do processamento, e guardado. Veja [limitações](#limitações-conhecidas).
+
+---
+
 ## Modelo de dados
 
 ```mermaid
@@ -584,7 +701,7 @@ Escolhas de modelagem:
 - **Taxa em `numeric(18,8)`:** exata e com precisão suficiente para o iene (`0.03374`).
 - **`GENERATED ALWAYS AS IDENTITY`:** é a forma padrão SQL de gerar ids e substitui o antigo `serial`.
 - **`row_number`:** permite apontar ao usuário a linha exata do arquivo que gerou cada transação ou erro.
-- **Índices:** `transactions` ainda não tem índices secundários **de propósito**. Na fase 5 eles entram junto com o `EXPLAIN ANALYZE` antes e depois. `import_errors` já tem `(import_id, id)`, que é o que a paginação usa.
+- **Índices mínimos:** `transactions` tem um único índice secundário, `(import_id)`, escolhido por medição (veja [otimização de queries](#otimização-de-queries)). `import_errors` tem `(import_id, id)`, que é o que a paginação usa. Numa tabela que recebe milhões de linhas por `COPY`, cada índice é custo em toda escrita, então só entra o que se paga.
 - **Migrações:** são geradas pelo `drizzle-kit` a partir do schema em TypeScript e aplicadas por um container `migrate` antes de api e worker subirem.
 
 ---
@@ -656,6 +773,66 @@ servida pelo índice `(import_id, id)`.
 - **Por que não `OFFSET`:** a página 1.000 de um relatório grande faria o banco ler e descartar 100 mil linhas. Com o cursor, o índice vai direto ao ponto e o custo por página é constante.
 - **Como saber se há próxima página:** buscamos `limit + 1` registros, o que evita um `COUNT(*)`.
 
+### `GET /imports/:id/report`
+
+Totais em centavos de real. Responde `409` se a importação não estiver `completed`. Trecho real
+da resposta para a importação de 5M de linhas, com um item de cada lista:
+
+```json
+{
+  "importId": "5da8951b-20ce-45aa-8e61-4cde79beca31",
+  "totals": {
+    "transactions": 4994945,
+    "creditsBrlCents": 499592844896,
+    "debitsBrlCents": -567258136196,
+    "netBrlCents": -67665291300
+  },
+  "byMonth": [
+    {
+      "month": "2023-01",
+      "transactions": 212441,
+      "creditsBrlCents": 21242565677,
+      "debitsBrlCents": -24076710524,
+      "netBrlCents": -2834144847
+    }
+  ],
+  "byCategory": [
+    {
+      "category": "alimentação",
+      "transactions": 624747,
+      "creditsBrlCents": 62215786364,
+      "debitsBrlCents": -71011654801,
+      "netBrlCents": -8795868437
+    }
+  ],
+  "byCurrency": [
+    {
+      "currency": "USD",
+      "transactions": 71928,
+      "creditsBrlCents": 27599643249,
+      "debitsBrlCents": -31780190116,
+      "netBrlCents": -4180546867,
+      "netOriginalCents": -800950418
+    }
+  ]
+}
+```
+
+Em USD, o saldo na moeda original (`netOriginalCents`: US$ -8,0 milhões) e o convertido
+(`netBrlCents`: R$ -41,8 milhões) dão uma taxa média de ~5,22: cada transação foi convertida pela
+PTAX do próprio dia, e não por uma taxa única.
+
+### `GET /imports/:id/report.csv`
+
+Mês × categoria × moeda, em reais com 2 casas, em stream. Responde `409` se a importação não estiver `completed`.
+
+```csv
+month,category,currency,transactions,amount_original,amount_brl
+2023-01,,AUD,411,-48680.78,-175429.45
+2023-01,,BRL,23713,-2402589.32,-2402589.32
+2023-01,,CAD,398,-132011.92,-509776.44
+```
+
 ---
 
 ## Organização do código
@@ -663,7 +840,7 @@ servida pelo índice `(import_id, id)`.
 ```
 apps/
   api/                 NestJS HTTP
-    src/imports/       controller, service, portas e adapters (Drizzle, RabbitMQ)
+    src/imports/       controller, service, portas e adapters (Drizzle, RabbitMQ), relatórios
     src/storage/       FileStorage: gravação do upload em stream com limite de bytes
   worker/              NestJS microservice (RabbitMQ)
     src/imports/       consumer, ImportProcessor (pipeline), checkpoint e COPY
@@ -706,8 +883,8 @@ flowchart TD
 ```mermaid
 flowchart TB
     e2e["Integração com RabbitMQ + Postgres reais<br/>worker Nest de verdade, API PTAX simulada por HTTP local<br/>retry, DLQ, retomada sem duplicar"]
-    int["Integração com Postgres real<br/>COPY, checkpoint, import_errors, cache PTAX, paginação"]
-    unit["Unitários (140)<br/>domínio, processador, consumer, cliente HTTP, retry, cache"]
+    int["Integração com Postgres real<br/>COPY, checkpoint, import_errors, cache PTAX, paginação, relatórios"]
+    unit["Unitários (147)<br/>domínio, processador, consumer, cliente HTTP, retry, cache, relatórios"]
     e2e --- int --- unit
 ```
 
@@ -757,20 +934,24 @@ acho que o Postgres e o RabbitMQ fazem.
 
 Cada decisão com as alternativas consideradas e o motivo da escolha.
 
-| Decisão                                                       | Alternativas                                                     | Por quê                                                                                                                      |
-| ------------------------------------------------------------- | ---------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
-| Upload como corpo bruto `text/csv`                            | multipart (multer)                                               | O request já é o stream; sem dependência e sem buffer intermediário. Multipart só faz sentido com vários campos              |
-| `COPY FROM STDIN` em lotes                                    | `INSERT` em lote, `COPY` único                                   | Ordem de grandeza mais rápido que `INSERT`; lotes dão progresso, transações curtas e retomada                                |
-| Checkpoint na mesma transação do lote                         | `DELETE` dos parciais, `ON CONFLICT`                             | Retomada exata sem apagar nada; `COPY` não suporta `ON CONFLICT`; `DELETE` precisaria de índice e varreria milhões de linhas |
-| Token de fencing                                              | lock pessimista, lease com expiração                             | Simples, sem relógio nem heartbeat; protege contra entrega duplicada do RabbitMQ                                             |
-| Fila de retry por nível com TTL                               | plugin delayed-message, TTL por mensagem, `setTimeout` no worker | Recurso nativo do RabbitMQ; sem head-of-line blocking; o worker não fica parado esperando                                    |
-| DLQ só para falha transitória esgotada                        | DLQ para toda falha                                              | A DLQ é para o que pode ser reprocessado; falha permanente já está explicada no status                                       |
-| PTAX por janela com cache persistente                         | uma requisição por dia, cache só em memória                      | 49 requisições em vez de ~5 mil; cotação publicada é imutável, então o cache nunca invalida                                  |
-| Dinheiro em centavos `bigint` e conversão com `BigInt`        | `float`, `numeric` em tudo                                       | Exato e rápido; `float` erra centavos                                                                                        |
-| Validação escrita à mão no caminho quente, Zod nas fronteiras | Zod em tudo, TypeBox                                             | Validação e conversão numa passada, sem alocação extra por linha; Zod onde o volume é baixo e a clareza importa              |
-| Monorepo com pnpm workspaces                                  | modo monorepo do Nest CLI                                        | `node_modules` estrito prova que o domínio não depende de framework; cada pacote declara o que usa                           |
-| Drizzle + SQL puro                                            | TypeORM, Prisma                                                  | Schema tipado e migrações geradas; SQL puro onde o desempenho importa (`COPY`, agregações)                                   |
-| Vitest e Biome                                                | Jest, ESLint + Prettier                                          | Mais rápidos, menos configuração; o Vite 8 (Oxc) suporta os decorators com metadados que o Nest usa                          |
+| Decisão                                                       | Alternativas                                                     | Por quê                                                                                                                                      |
+| ------------------------------------------------------------- | ---------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| Upload como corpo bruto `text/csv`                            | multipart (multer)                                               | O request já é o stream; sem dependência e sem buffer intermediário. Multipart só faz sentido com vários campos                              |
+| `COPY FROM STDIN` em lotes                                    | `INSERT` em lote, `COPY` único                                   | Ordem de grandeza mais rápido que `INSERT`; lotes dão progresso, transações curtas e retomada                                                |
+| Checkpoint na mesma transação do lote                         | `DELETE` dos parciais, `ON CONFLICT`                             | Retomada exata sem apagar nada; `COPY` não suporta `ON CONFLICT`; `DELETE` precisaria de índice e varreria milhões de linhas                 |
+| Token de fencing                                              | lock pessimista, lease com expiração                             | Simples, sem relógio nem heartbeat; protege contra entrega duplicada do RabbitMQ                                                             |
+| Fila de retry por nível com TTL                               | plugin delayed-message, TTL por mensagem, `setTimeout` no worker | Recurso nativo do RabbitMQ; sem head-of-line blocking; o worker não fica parado esperando                                                    |
+| DLQ só para falha transitória esgotada                        | DLQ para toda falha                                              | A DLQ é para o que pode ser reprocessado; falha permanente já está explicada no status                                                       |
+| PTAX por janela com cache persistente                         | uma requisição por dia, cache só em memória                      | 49 requisições em vez de ~5 mil; cotação publicada é imutável, então o cache nunca invalida                                                  |
+| Dinheiro em centavos `bigint` e conversão com `BigInt`        | `float`, `numeric` em tudo                                       | Exato e rápido; `float` erra centavos                                                                                                        |
+| Validação escrita à mão no caminho quente, Zod nas fronteiras | Zod em tudo, TypeBox                                             | Validação e conversão numa passada, sem alocação extra por linha; Zod onde o volume é baixo e a clareza importa                              |
+| Monorepo com pnpm workspaces                                  | modo monorepo do Nest CLI                                        | `node_modules` estrito prova que o domínio não depende de framework; cada pacote declara o que usa                                           |
+| Drizzle + SQL puro                                            | TypeORM, Prisma                                                  | Schema tipado e migrações geradas; SQL puro onde o desempenho importa (`COPY`, agregações)                                                   |
+| Vitest e Biome                                                | Jest, ESLint + Prettier                                          | Mais rápidos, menos configuração; o Vite 8 (Oxc) suporta os decorators com metadados que o Nest usa                                          |
+| Só o índice B-tree `(import_id)` em `transactions`            | índice de cobertura com `INCLUDE`, nenhum índice                 | Medido: escala com a importação e não com a tabela, custa ~1% no `COPY`; o de cobertura é 10x maior, custa ~25% na escrita e quase não ganha |
+| `GROUPING SETS` para o relatório                              | quatro consultas, agregação em JavaScript                        | Uma leitura da tabela para os quatro agrupamentos; nenhum dado sai do banco além do resultado                                                |
+| CSV via `COPY ... TO STDOUT`                                  | montar o CSV na api, biblioteca de CSV                           | O Postgres gera o CSV corretamente escapado e os bytes passam em stream, sem ocupar memória na api                                           |
+| Relatório só de importação concluída (`409`)                  | relatório parcial                                                | Totais de uma importação em andamento ainda vão mudar; um número parcial seria enganoso                                                      |
 
 ---
 
@@ -881,6 +1062,44 @@ nos apps e os adapters (Drizzle, `pg-copy-streams`, `fetch`) as implementam.
 </details>
 
 <details>
+<summary><b>Como você decidiu qual índice criar?</b></summary>
+
+Medindo. Rodei `EXPLAIN (ANALYZE, BUFFERS)` na consulta do relatório em três cenários: sem
+índice, B-tree em `import_id` e índice de cobertura com `INCLUDE`. Sem índice, o seq scan lia a
+tabela inteira e o custo crescia com todas as importações (de 119 mil para 221 mil páginas quando a
+tabela foi de 7M para 13M de linhas). Com o B-tree ficou em 17,9 mil páginas nos dois casos. O de
+cobertura leu menos páginas, mas era 10x maior e deixava o `COPY` ~25% mais lento, para quase
+nenhum ganho, porque o custo restante é agregar 1M de linhas. Veja
+[otimização de queries](#otimização-de-queries).
+</details>
+
+<details>
+<summary><b>Por que olhar buffers e não só o tempo do EXPLAIN ANALYZE?</b></summary>
+
+O tempo depende do cache e da carga da máquina. Nas minhas medições, a carga variava muito por
+causa de outros processos, e o mesmo plano com B-tree oscilou entre 351 ms e 930 ms. As páginas lidas (`BUFFERS`)
+medem o trabalho que o plano exige e são estáveis, então mostram de verdade se um índice reduz o
+trabalho.
+</details>
+
+<details>
+<summary><b>Um índice sempre deixa tudo mais rápido?</b></summary>
+
+Não. Ele acelera leituras que filtram pelas colunas dele e cobra em toda escrita: cada linha
+inserida também entra no índice. Numa tabela que recebe milhões de linhas por `COPY`, o índice de
+cobertura custou ~25% na ingestão. Além disso, ocupa espaço e disputa cache com os dados.
+</details>
+
+<details>
+<summary><b>Como você exporta um relatório grande sem estourar a memória da api?</b></summary>
+
+Com `COPY (SELECT ...) TO STDOUT` e `pg-copy-streams`: o Postgres gera o CSV e eu faço
+`pipeline(copyStream, response)`. Os bytes passam pela api em pedaços, com backpressure se o cliente
+for lento. A validação (404 e 409) acontece antes do primeiro byte. Se o cliente desconectar no meio,
+descarto a conexão do pool, porque ela ficou com um `COPY` pela metade.
+</details>
+
+<details>
 <summary><b>O que você faria diferente em produção?</b></summary>
 
 Veja [limitações conhecidas](#limitações-conhecidas): outbox transacional na api, S3 no lugar do
@@ -912,6 +1131,14 @@ Coisas que eu sei que existem e como resolveria:
   faria em etapas (expand/contract): coluna nula, backfill em lotes e só depois `NOT NULL`.
 - **Observabilidade.** Só há logs. Faltam métricas (linhas/s, latência da PTAX, profundidade das
   filas) e tracing entre api e worker.
+- **O relatório é recalculado a cada chamada.** Para 5M de linhas, o JSON leva ~2 s. Como uma
+  importação concluída é imutável, o resumo poderia ser calculado uma vez no fim do processamento e
+  guardado numa tabela, deixando a consulta instantânea.
+- **Índice criado sem `CONCURRENTLY`.** A migração `0003` trava a escrita em `transactions` enquanto
+  cria o índice, o que numa tabela de milhões de linhas leva dezenas de segundos. Em produção usaria
+  `CREATE INDEX CONCURRENTLY`, que não bloqueia, mas não pode rodar dentro da transação da migração.
+- **api sem healthcheck.** O `docker compose up --wait` considera a api pronta assim que o container
+  inicia, antes de o Nest aceitar conexões. Um `GET /health` com healthcheck no compose resolveria.
 
 ---
 
@@ -923,8 +1150,8 @@ Coisas que eu sei que existem e como resolveria:
 | 2    | GitHub Actions, gerador de CSV sintético determinístico                                         | Concluída |
 | 3    | Cotação PTAX com timeout, retry e cache em três camadas                                         | Concluída |
 | 4    | Retry com backoff na fila, DLQ, checkpoint transacional, fencing, relatório de erros            | Concluída |
-| 5    | Relatórios consolidados, exportação CSV em stream, `EXPLAIN ANALYZE` antes e depois dos índices | Próxima   |
-| 6    | Benchmark de 1M e 5M de linhas: tempo, linhas/s e pico de memória do worker                     | Planejada |
+| 5    | Relatórios consolidados, exportação CSV em stream, `EXPLAIN ANALYZE` antes e depois dos índices | Concluída |
+| 6    | Benchmark de 1M e 5M de linhas: tempo, linhas/s e pico de memória do worker                     | Próxima   |
 
 ---
 
