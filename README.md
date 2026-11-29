@@ -15,9 +15,9 @@ HTTP até o `COPY` do banco.
 O projeto foi feito para estudo e portfólio. Este README explica **como** o sistema funciona e
 **por que** cada decisão foi tomada, para servir de material de revisão.
 
-> **Status:** fases 1 a 5 concluídas (pipeline, CI, PTAX, resiliência, relatórios e otimização
-> de queries). A fase 6 (benchmark de memória e vazão) está em andamento. Veja o
-> [roadmap](#roadmap).
+> **Status:** as 6 fases do plano estão concluídas (pipeline, CI, PTAX, resiliência, relatórios
+> com otimização de queries e benchmark). Veja o [roadmap](#roadmap) e as
+> [limitações conhecidas](#limitações-conhecidas).
 
 ---
 
@@ -33,6 +33,7 @@ O projeto foi feito para estudo e portfólio. Este README explica **como** o sis
 - [Resiliência](#resiliência)
 - [Relatórios](#relatórios)
 - [Otimização de queries](#otimização-de-queries)
+- [Benchmark](#benchmark)
 - [Modelo de dados](#modelo-de-dados)
 - [API HTTP](#api-http)
 - [Organização do código](#organização-do-código)
@@ -52,11 +53,11 @@ O projeto foi feito para estudo e portfólio. Este README explica **como** o sis
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Node.js + NestJS com microsserviços | `apps/api` (HTTP) e `apps/worker` (microsserviço RabbitMQ), dois processos independentes                                                                                                                          |
 | RabbitMQ e processamento assíncrono | Evento `import.requested`, ack manual, [filas de retry com atraso e DLQ](#retry-em-dois-níveis)                                                                                                                   |
-| Grandes volumes com streaming       | Upload direto para o disco e leitura linha a linha com backpressure: [memória constante](#streaming-e-memória-constante)                                                                                          |
+| Grandes volumes com streaming       | Upload e leitura em stream com backpressure. [Benchmark](#benchmark): 5M de linhas (298 MB) com pico de 143 MB de RSS no worker, o mesmo patamar de 1M                                                            |
 | PostgreSQL e desempenho             | `COPY FROM STDIN` em lotes, [checkpoint transacional](#checkpoint-transacional), `GROUPING SETS`, `COPY TO STDOUT` em stream, paginação keyset e [índice escolhido por `EXPLAIN ANALYZE`](#otimização-de-queries) |
 | Integração de APIs                  | [Cliente da API PTAX](#cotação-ptax) com timeout, retry com backoff e jitter, validação de resposta e cache em três camadas                                                                                       |
 | Clean Code e arquitetura            | Domínio sem framework, portas e adapters, [decisões registradas](#decisões-técnicas)                                                                                                                              |
-| Testes                              | 147 testes unitários (Vitest) e testes de integração com Postgres e RabbitMQ reais (Testcontainers)                                                                                                               |
+| Testes                              | 149 testes unitários (Vitest) e testes de integração com Postgres e RabbitMQ reais (Testcontainers)                                                                                                               |
 | Git, Docker e CI                    | Commits pequenos e descritivos, Docker multi-stage, `docker compose up` sobe tudo, GitHub Actions a cada push                                                                                                     |
 
 ---
@@ -136,17 +137,18 @@ docker compose up -d worker
 
 ### Comandos de desenvolvimento
 
-| Comando                 | O que faz                                                                     |
-| ----------------------- | ----------------------------------------------------------------------------- |
-| `pnpm lint`             | Biome (lint e formatação), falhando também com warnings                       |
-| `pnpm format`           | Aplica a formatação e as correções seguras do Biome                           |
-| `pnpm typecheck`        | TypeScript strict em todos os pacotes e scripts                               |
-| `pnpm test`             | Testes unitários (Vitest), sem Docker                                         |
-| `pnpm test:integration` | Testes de integração com Postgres e RabbitMQ reais (precisa Docker)           |
-| `pnpm build`            | Compila os pacotes na ordem das dependências (`tsc -b`)                       |
-| `pnpm db:generate`      | Gera uma migração a partir do schema Drizzle                                  |
-| `pnpm generate:csv`     | Gera CSV sintético (`--rows`, `--seed`, `--foreign-ratio`, `--invalid-ratio`) |
-| `pnpm explain:report`   | Mede a consulta do relatório com `EXPLAIN ANALYZE` em 3 cenários de índice    |
+| Comando                 | O que faz                                                                                    |
+| ----------------------- | -------------------------------------------------------------------------------------------- |
+| `pnpm lint`             | Biome (lint e formatação), falhando também com warnings                                      |
+| `pnpm format`           | Aplica a formatação e as correções seguras do Biome                                          |
+| `pnpm typecheck`        | TypeScript strict em todos os pacotes e scripts                                              |
+| `pnpm test`             | Testes unitários (Vitest), sem Docker                                                        |
+| `pnpm test:integration` | Testes de integração com Postgres e RabbitMQ reais (precisa Docker)                          |
+| `pnpm build`            | Compila os pacotes na ordem das dependências (`tsc -b`)                                      |
+| `pnpm db:generate`      | Gera uma migração a partir do schema Drizzle                                                 |
+| `pnpm generate:csv`     | Gera CSV sintético (`--rows`, `--seed`, `--foreign-ratio`, `--invalid-ratio`)                |
+| `pnpm explain:report`   | Mede a consulta do relatório com `EXPLAIN ANALYZE` em 3 cenários de índice                   |
+| `pnpm benchmark`        | Importa arquivos pela stack e mede tempo, vazão e memória do worker ([detalhes](#benchmark)) |
 
 ---
 
@@ -275,7 +277,7 @@ for await (const row of rows) {
 
 **Backpressure** é o mecanismo que impede uma etapa rápida de inundar uma lenta. Aqui ele acontece sozinho:
 
-- **No worker:** enquanto o `await this.flush(...)` não termina, o `for await` não pede outra linha. O `csv-parse` então para de consumir o stream do arquivo, e o `createReadStream` para de ler do disco. Por isso a memória fica limitada a **um lote** (`COPY_BATCH_SIZE`), seja o arquivo de 1 MB ou de 5 GB.
+- **No worker:** enquanto o `await this.flush(...)` não termina, o `for await` não pede outra linha. O `csv-parse` então para de consumir o stream do arquivo, e o `createReadStream` para de ler do disco. Por isso a memória fica limitada a **um lote** (`COPY_BATCH_SIZE`), seja o arquivo de 1 MB ou de 5 GB. O [benchmark](#benchmark) confirma: 1M e 5M de linhas atingem o mesmo pico de memória.
 - **No upload:** o `pipeline(request, contador, arquivo)` faz o mesmo. Se o disco ficar lento, o Node para de ler o socket, e o TCP faz o cliente desacelerar.
 
 **Por que `COPY` e não `INSERT`?**
@@ -637,6 +639,107 @@ do processamento, e guardado. Veja [limitações](#limitações-conhecidas).
 
 ---
 
+## Benchmark
+
+A pergunta: **a memória do worker realmente fica constante, qualquer que seja o tamanho do arquivo?**
+A resposta é sim, mas o primeiro número medido enganava, e entender por quê foi a parte mais
+instrutiva do projeto.
+
+### Método
+
+[`scripts/benchmark.mts`](scripts/benchmark.mts) (`pnpm benchmark`) roda na stack do `docker compose`:
+
+1. **Processo novo:** recria o container do worker, para o pico de memória ser só daquela rodada.
+2. **Upload:** envia o arquivo pela api em stream, como um cliente real.
+3. **Amostragem:** a cada 500 ms, lê o **RSS do processo Node** (`VmRSS` em `/proc/1/status`) e o progresso da importação.
+4. **Pico:** no fim, lê o `VmHWM`, o pico de RSS registrado pelo kernel, e gera a tabela e os gráficos SVG em [`docs/benchmark/`](docs/benchmark/).
+
+**Por que RSS do processo e não a memória do container:** a memória do container inclui o cache
+de páginas do kernel, que cresce ao ler um arquivo de 298 MB e não é memória do Node. O RSS é a
+memória física de fato ocupada pelo processo.
+
+Arquivos gerados com `pnpm generate:csv` (seed 42, 10% em moeda estrangeira, 0,1% de linhas
+inválidas). O cache de cotações já estava no Postgres, então o benchmark mede o pipeline e não a
+API do Banco Central.
+
+### Resultados
+
+| Rodada                         |    Linhas | Arquivo | Processamento | Linhas/s | RSS parado | Pico de RSS |
+| ------------------------------ | --------: | ------: | ------------: | -------: | ---------: | ----------: |
+| 1M, lote 10.000, sem limite    | 1.000.000 |   60 MB |        23,0 s |   43.537 |     114 MB |      327 MB |
+| 5M, lote 10.000, sem limite    | 5.000.000 |  298 MB |       125,1 s |   39.981 |     115 MB |      333 MB |
+| 1M, lote 10.000, limite 256 MB | 1.000.000 |   60 MB |        28,5 s |   35.148 |     101 MB |      135 MB |
+| 5M, lote 10.000, limite 256 MB | 5.000.000 |  298 MB |       138,2 s |   36.172 |     101 MB |      143 MB |
+| 1M, lote 1.000, limite 256 MB  | 1.000.000 |   60 MB |        31,6 s |   31.673 |     100 MB |      116 MB |
+| 1M, lote 50.000, limite 256 MB | 1.000.000 |   60 MB |        22,9 s |   43.706 |     100 MB |      176 MB |
+
+![A memória não cresce com o tamanho do arquivo](docs/benchmark/memory-by-file-size.svg)
+
+**1. A memória não cresce com o arquivo.** Com 5 vezes mais linhas (298 MB de CSV), o pico subiu
+6 MB sem limite e 8 MB com limite. As linhas do gráfico sobem no começo e ficam planas até o fim.
+É o [backpressure](#streaming-e-memória-constante) funcionando: nunca há mais de um lote em memória.
+
+**2. Os 330 MB sem limite não são o que o worker precisa.** Rodando o mesmo arquivo com o
+container limitado a 256 MB, o pico foi **135 MB, 34 MB acima do worker parado**. A diferença
+está no V8:
+
+```bash
+$ docker compose exec worker node -p 'require("v8").getHeapStatistics().heap_size_limit / 2**20'
+2240   # sem limite no container
+259    # com WORKER_MEMORY_LIMIT=256m
+```
+
+- **O que o V8 decide na subida:** o Node dimensiona o heap pelo limite de memória do cgroup **no momento em que inicia**. Sem limite, ele se permite 2,2 GB.
+- **Consequência:** com tanto espaço, o coletor de lixo é preguiçoso e deixa lixo acumular até ~330 MB antes de limpar. Não é vazamento, porque a linha fica plana. É o V8 usando memória que acredita estar sobrando.
+- **Com o limite na subida:** o heap máximo cai para 259 MB, a coleta fica mais frequente e o consumo real aparece.
+
+**Um erro meu no primeiro desenho do teste:** apliquei o limite com `docker update` com o worker
+já rodando. O V8 já tinha decidido 2,2 GB de heap, passou de 256 MB e foi **morto pelo kernel
+(OOM)**. Por isso o compose aceita `WORKER_MEMORY_LIMIT`, aplicado na criação do container. Em
+produção, o limite de memória do container (ou `--max-old-space-size`) deve estar definido
+**desde a subida**, senão o processo não sabe que precisa economizar.
+
+![Quem define a memória é o tamanho do lote](docs/benchmark/memory-by-batch-size.svg)
+
+**3. Quem define a memória é o tamanho do lote.** Mesmo arquivo de 1M de linhas, mesmo limite:
+
+| Lote   | Acima do worker parado | Linhas/s |
+| ------ | ---------------------: | -------: |
+| 1.000  |                 +16 MB |   31.673 |
+| 10.000 |                 +34 MB |   35.148 |
+| 50.000 |                 +76 MB |   43.706 |
+
+É uma troca: lotes maiores fazem menos transações e idas ao banco, então tendem a dar mais vazão,
+mas ocupam mais memória e uma retentativa refaz mais linhas. O padrão de 10.000 fica no meio.
+`COPY_BATCH_SIZE` é configurável.
+
+### Ressalva sobre os tempos
+
+A máquina das medições (10 CPUs) estava sob carga de outros processos, com load average entre 28
+e 57 durante as rodadas. Por isso **os tempos e as vazões são pessimistas e ruidosos**: a mesma
+rodada de 1M variou de 16 s a 23 s em execuções diferentes ao longo do projeto. As conclusões
+sobre **memória** não dependem disso, porque o RSS não muda com a carga da CPU. Já as diferenças
+de vazão entre linhas da tabela (por exemplo, com e sem limite) estão dentro do ruído e não devem
+ser lidas como efeito do limite.
+
+### Como reproduzir
+
+```bash
+docker compose up -d --build --wait
+pnpm generate:csv --rows 1000000 --out data/extrato-1000000.csv
+pnpm generate:csv --rows 5000000 --out data/extrato-5000000.csv
+
+# Cada --run é arquivo[:batch=N][:mem=LIMITE]
+pnpm benchmark --run data/extrato-1000000.csv --run data/extrato-5000000.csv \
+  --run data/extrato-1000000.csv:mem=256m --run data/extrato-5000000.csv:mem=256m \
+  --run data/extrato-1000000.csv:batch=1000:mem=256m --run data/extrato-1000000.csv:batch=50000:mem=256m
+
+# Só regerar tabela e gráficos a partir de um resultado salvo
+pnpm benchmark --from docs/benchmark/results.json
+```
+
+---
+
 ## Modelo de dados
 
 ```mermaid
@@ -888,7 +991,7 @@ flowchart TD
 flowchart TB
     e2e["Integração com RabbitMQ + Postgres reais<br/>worker Nest de verdade, API PTAX simulada por HTTP local<br/>retry, DLQ, retomada sem duplicar"]
     int["Integração com Postgres real<br/>COPY, checkpoint, import_errors, cache PTAX, paginação, relatórios"]
-    unit["Unitários (147)<br/>domínio, processador, consumer, cliente HTTP, retry, cache, relatórios"]
+    unit["Unitários (149)<br/>domínio, processador, consumer, cliente HTTP, retry, cache, relatórios"]
     e2e --- int --- unit
 ```
 
@@ -931,6 +1034,7 @@ acho que o Postgres e o RabbitMQ fazem.
 - **Ordem de subida:** `migrate` roda antes de api e worker (`service_completed_successfully`).
 - **Healthchecks reais:** `pg_isready` no Postgres, `check_port_connectivity` no RabbitMQ e `GET /health` na api (Nest aceitando conexões e banco respondendo). Assim `docker compose up --wait` só retorna quando a api pode receber upload. Sem o da api, o primeiro upload logo após a subida chegava a falhar.
 - **Arquivos:** um volume compartilhado guarda os uploads.
+- **Variáveis para experimentos:** `API_PORT`, `POSTGRES_PORT`, `PTAX_BASE_URL`, `IMPORT_RETRY_DELAYS_MS`, `COPY_BATCH_SIZE` e `WORKER_MEMORY_LIMIT` podem ser sobrescritas na linha de comando, por exemplo `WORKER_MEMORY_LIMIT=256m docker compose up -d worker`.
 
 ---
 
@@ -955,6 +1059,7 @@ Cada decisão com as alternativas consideradas e o motivo da escolha.
 | Só o índice B-tree `(import_id)` em `transactions`            | índice de cobertura com `INCLUDE`, nenhum índice                 | Medido: escala com a importação e não com a tabela, custa ~1% no `COPY`; o de cobertura é 10x maior, custa ~25% na escrita e quase não ganha |
 | `GROUPING SETS` para o relatório                              | quatro consultas, agregação em JavaScript                        | Uma leitura da tabela para os quatro agrupamentos; nenhum dado sai do banco além do resultado                                                |
 | CSV via `COPY ... TO STDOUT`                                  | montar o CSV na api, biblioteca de CSV                           | O Postgres gera o CSV corretamente escapado e os bytes passam em stream, sem ocupar memória na api                                           |
+| Lote padrão de 10.000 linhas                                  | 1.000, 50.000                                                    | Medido: +34 MB de memória contra +16 MB (1.000) e +76 MB (50.000); vazão intermediária e retentativa refazendo no máximo 10.000 linhas       |
 | Relatório só de importação concluída (`409`)                  | relatório parcial                                                | Totais de uma importação em andamento ainda vão mudar; um número parcial seria enganoso                                                      |
 
 ---
@@ -1104,6 +1209,26 @@ descarto a conexão do pool, porque ela ficou com um `COPY` pela metade.
 </details>
 
 <details>
+<summary><b>Como você provou que a memória fica constante?</b></summary>
+
+Medindo o RSS do processo do worker a cada 500 ms durante importações de 1M e 5M de linhas. Com 5
+vezes mais dados o pico subiu 6 a 8 MB, e as curvas ficam planas do início ao fim. Também variei o
+tamanho do lote: o pico acompanha o lote (+16 MB com 1.000, +76 MB com 50.000), não o arquivo.
+Medi o RSS do processo, e não a memória do container, porque esta inclui o cache de páginas do
+kernel ao ler o arquivo. Veja o [benchmark](#benchmark).
+</details>
+
+<details>
+<summary><b>Sem limite, o worker chegou a 330 MB. Isso é vazamento?</b></summary>
+
+Não: a curva fica plana, e vazamento cresceria sem parar. É o V8 dimensionando o heap pelo limite
+de memória do container na inicialização. Sem limite, ele se permitiu 2,2 GB e coletou lixo tarde.
+Com o container limitado a 256 MB desde a subida, o heap máximo caiu para 259 MB e o pico real foi
+135 MB. Descobri isso porque meu primeiro teste aplicou o limite com o processo já rodando, e o
+kernel o matou por OOM: o V8 continuava achando que tinha 2,2 GB.
+</details>
+
+<details>
 <summary><b>O que você faria diferente em produção?</b></summary>
 
 Veja [limitações conhecidas](#limitações-conhecidas): outbox transacional na api, S3 no lugar do
@@ -1128,7 +1253,11 @@ Coisas que eu sei que existem e como resolveria:
   vários hosts, trocar `FileStorage` e `ImportFileReader` por S3 (as portas já existem para isso).
 - **Leitura e gravação não se sobrepõem.** O worker espera o `COPY` de um lote terminar antes de
   ler o próximo, então nenhum dos dois processos chega a 100% de CPU. Um _double buffering_
-  (parsear o lote N+1 enquanto o N grava) deve aumentar a vazão. Isso será medido na fase 6.
+  (parsear o lote N+1 enquanto o N grava) deve aumentar a vazão, ao custo de até dois lotes em
+  memória.
+- **Worker sem limite de memória por padrão.** O [benchmark](#benchmark) mostrou que, sem limite,
+  o V8 se permite 2,2 GB de heap e ocupa ~330 MB por preguiça do coletor de lixo, contra ~140 MB
+  com limite. Em produção eu definiria o limite do container (`WORKER_MEMORY_LIMIT`) desde a subida.
 - **Sem limite de erros armazenados.** Um arquivo de 5M de linhas inválidas gera 5M de registros em
   `import_errors`. Um teto configurável (mantendo a contagem exata) seria prudente.
 - **Migrações diretas.** `ADD COLUMN ... NOT NULL` em tabela grande trava a tabela. Em produção,
@@ -1153,7 +1282,7 @@ Coisas que eu sei que existem e como resolveria:
 | 3    | Cotação PTAX com timeout, retry e cache em três camadas                                         | Concluída |
 | 4    | Retry com backoff na fila, DLQ, checkpoint transacional, fencing, relatório de erros            | Concluída |
 | 5    | Relatórios consolidados, exportação CSV em stream, `EXPLAIN ANALYZE` antes e depois dos índices | Concluída |
-| 6    | Benchmark de 1M e 5M de linhas: tempo, linhas/s e pico de memória do worker                     | Próxima   |
+| 6    | Benchmark de 1M e 5M de linhas: tempo, linhas/s e pico de memória do worker                     | Concluída |
 
 ---
 
