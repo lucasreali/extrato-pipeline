@@ -163,8 +163,8 @@ flowchart LR
 
     subgraph api["apps/api (NestJS HTTP)"]
         upload["POST /imports<br/>upload em stream"]
-        relay["OutboxRelay<br/>publica eventos pendentes"]
         status["GET /imports/:id<br/>/errors, /report, /report.csv"]
+        relay["OutboxRelay<br/>publica eventos pendentes"]
     end
 
     subgraph worker["apps/worker (NestJS microservice)"]
