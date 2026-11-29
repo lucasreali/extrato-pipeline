@@ -741,6 +741,10 @@ curl -T extrato.csv -H 'Content-Type: text/csv' 'http://localhost:3000/imports?f
 | `415`  | `Content-Type` diferente de `text/csv`                    |
 | `503`  | Não foi possível enfileirar (RabbitMQ indisponível)       |
 
+### `GET /health`
+
+`200 {"status":"ok"}` quando a api aceita conexões e o Postgres responde; `503` se o banco não responder. Usado pelo healthcheck do compose.
+
 ### `GET /imports/:id`
 
 Status e contadores. Durante o processamento, os contadores avançam a cada lote gravado.
@@ -925,7 +929,7 @@ acho que o Postgres e o RabbitMQ fazem.
 **Compose**:
 
 - **Ordem de subida:** `migrate` roda antes de api e worker (`service_completed_successfully`).
-- **Healthchecks reais:** `pg_isready` no Postgres e `check_port_connectivity` no RabbitMQ.
+- **Healthchecks reais:** `pg_isready` no Postgres, `check_port_connectivity` no RabbitMQ e `GET /health` na api (Nest aceitando conexões e banco respondendo). Assim `docker compose up --wait` só retorna quando a api pode receber upload. Sem o da api, o primeiro upload logo após a subida chegava a falhar.
 - **Arquivos:** um volume compartilhado guarda os uploads.
 
 ---
@@ -1137,8 +1141,6 @@ Coisas que eu sei que existem e como resolveria:
 - **Índice criado sem `CONCURRENTLY`.** A migração `0003` trava a escrita em `transactions` enquanto
   cria o índice, o que numa tabela de milhões de linhas leva dezenas de segundos. Em produção usaria
   `CREATE INDEX CONCURRENTLY`, que não bloqueia, mas não pode rodar dentro da transação da migração.
-- **api sem healthcheck.** O `docker compose up --wait` considera a api pronta assim que o container
-  inicia, antes de o Nest aceitar conexões. Um `GET /health` com healthcheck no compose resolveria.
 
 ---
 

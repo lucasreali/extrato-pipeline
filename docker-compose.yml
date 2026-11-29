@@ -55,6 +55,18 @@ services:
       - "${API_PORT:-3000}:3000"
     volumes:
       - uploads:/data/uploads
+    # Pronta = Nest aceitando conexões e banco respondendo (a imagem alpine não tem curl).
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "node",
+          "-e",
+          "fetch('http://localhost:3000/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))",
+        ]
+      interval: 2s
+      timeout: 3s
+      retries: 30
     depends_on:
       migrate: { condition: service_completed_successfully }
       rabbitmq: { condition: service_healthy }
