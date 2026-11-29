@@ -29,6 +29,13 @@
       "when": 1795910672654,
       "tag": "0003_transactions_import_id_idx",
       "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1795913319292,
+      "tag": "0004_import_summary_lines",
+      "breakpoints": true
     }
   ]
 }

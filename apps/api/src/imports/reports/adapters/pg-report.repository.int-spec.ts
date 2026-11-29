@@ -3,15 +3,15 @@ import {
   createDatabase,
   createPool,
   type Database,
+  importSummaryLines,
   imports,
   runMigrations,
-  transactions,
 } from '@extrato/database';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { PgReportRepository } from './pg-report.repository';
 
-type NewTransaction = typeof transactions.$inferInsert;
+type NewSummaryLine = typeof importSummaryLines.$inferInsert;
 
 describe('PgReportRepository com PostgreSQL real', () => {
   let container: StartedPostgreSqlContainer;
@@ -36,47 +36,36 @@ describe('PgReportRepository com PostgreSQL real', () => {
       .returning({ id: imports.id });
     importId = target?.id ?? '';
 
-    const tx = (overrides: Partial<NewTransaction>): NewTransaction => ({
+    // Resumo como o worker grava ao concluir (uma linha por mês × categoria × moeda).
+    const line = (overrides: Partial<NewSummaryLine>): NewSummaryLine => ({
       importId,
-      rowNumber: 1,
-      externalId: 'TX',
-      occurredOn: '2024-03-10',
-      description: 'x',
-      amountCents: 0,
-      currency: 'BRL',
+      month: '2024-03-01',
       category: null,
-      amountBrlCents: 0,
+      currency: 'BRL',
+      transactions: 1,
+      creditsBrlCents: 0,
+      debitsBrlCents: 0,
+      netOriginalCents: 0,
       ...overrides,
     });
-    await db.insert(transactions).values([
-      tx({
-        occurredOn: '2024-03-05',
-        amountCents: 100_000,
-        amountBrlCents: 100_000,
-        category: 'renda',
-      }),
-      tx({
-        occurredOn: '2024-03-20',
-        amountCents: -2_500,
-        amountBrlCents: -2_500,
-        category: 'alimentação',
-      }),
-      tx({
-        occurredOn: '2024-04-02',
-        amountCents: -1_000,
-        amountBrlCents: -5_000,
-        currency: 'USD',
+    await db.insert(importSummaryLines).values([
+      line({ category: 'renda', creditsBrlCents: 100_000, netOriginalCents: 100_000 }),
+      line({ category: 'alimentação', debitsBrlCents: -2_500, netOriginalCents: -2_500 }),
+      line({
+        month: '2024-04-01',
         category: 'viagem',
-      }),
-      tx({
-        occurredOn: '2024-04-03',
-        amountCents: -500,
-        amountBrlCents: -2_500,
         currency: 'USD',
-        category: null,
+        debitsBrlCents: -5_000,
+        netOriginalCents: -1_000,
+      }),
+      line({
+        month: '2024-04-01',
+        currency: 'USD',
+        debitsBrlCents: -2_500,
+        netOriginalCents: -500,
       }),
       // Outra importação: não pode aparecer no relatório.
-      tx({ importId: other?.id ?? '', amountCents: 999_999, amountBrlCents: 999_999 }),
+      line({ importId: other?.id ?? '', creditsBrlCents: 999_999, netOriginalCents: 999_999 }),
     ]);
   });
 
@@ -136,7 +125,7 @@ describe('PgReportRepository com PostgreSQL real', () => {
     ]);
   });
 
-  it('relatório de importação sem transações vem zerado', async () => {
+  it('relatório de importação sem resumo vem zerado', async () => {
     const [empty] = await db
       .insert(imports)
       .values({ storageKey: 'c', sizeBytes: 1 })

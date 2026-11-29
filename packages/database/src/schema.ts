@@ -11,6 +11,7 @@ import {
   primaryKey,
   text,
   timestamp,
+  unique,
   uuid,
   varchar,
 } from 'drizzle-orm/pg-core';
@@ -71,6 +72,37 @@ export const transactions = pgTable(
   },
   // Também atende o ON DELETE CASCADE de imports, que sem ele varreria a tabela inteira.
   (table) => [index('transactions_import_id_idx').on(table.importId)],
+);
+
+/**
+ * Resumo pré-calculado de uma importação concluída: uma linha por mês × categoria × moeda.
+ * Calculado uma vez, na mesma transação que marca a importação como `completed` (que é
+ * imutável dali em diante). Os relatórios leem daqui (~1.500 linhas) em vez de agregar
+ * milhões de transações a cada chamada.
+ *
+ * Créditos e débitos ficam separados porque são somáveis entre linhas: o total de créditos
+ * por mês sai da soma das linhas daquele mês, o que não seria possível só com o saldo.
+ */
+export const importSummaryLines = pgTable(
+  'import_summary_lines',
+  {
+    importId: uuid('import_id')
+      .notNull()
+      .references(() => imports.id, { onDelete: 'cascade' }),
+    month: date('month', { mode: 'string' }).notNull(),
+    category: varchar('category', { length: 64 }),
+    currency: char('currency', { length: 3 }).notNull(),
+    transactions: integer('transactions').notNull(),
+    creditsBrlCents: bigint('credits_brl_cents', { mode: 'number' }).notNull(),
+    debitsBrlCents: bigint('debits_brl_cents', { mode: 'number' }).notNull(),
+    netOriginalCents: bigint('net_original_cents', { mode: 'number' }).notNull(),
+  },
+  // NULLS NOT DISTINCT: categoria nula é uma categoria ("sem categoria"), não um valor desconhecido.
+  (table) => [
+    unique('import_summary_lines_key')
+      .on(table.importId, table.month, table.category, table.currency)
+      .nullsNotDistinct(),
+  ],
 );
 
 /** Uma linha por campo inválido: uma linha do CSV com 3 problemas gera 3 registros. */

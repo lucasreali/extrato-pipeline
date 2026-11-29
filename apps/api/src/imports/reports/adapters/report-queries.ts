@@ -1,10 +1,10 @@
-// SQL dos relatórios num módulo próprio, sem decorators: o script de EXPLAIN
-// (scripts/explain-report.mts) importa daqui e mede exatamente o que a api executa.
+// SQL dos relatórios. Ambos leem `import_summary_lines`, o resumo pré-calculado pelo worker
+// ao concluir a importação (~1.500 linhas), e não os milhões de linhas de `transactions`.
 
 /**
- * Uma única passada na tabela calcula os quatro agrupamentos (mês, categoria, moeda e
- * total geral) com GROUPING SETS. GROUPING(col) = 1 indica que a coluna não faz parte
- * do agrupamento daquela linha.
+ * Uma passada calcula os quatro agrupamentos (mês, categoria, moeda e total geral) com
+ * GROUPING SETS. GROUPING(col) = 1 indica que a coluna não faz parte do agrupamento daquela
+ * linha. Créditos e débitos são somáveis entre as linhas do resumo.
  */
 export const SUMMARY_SQL = `
   SELECT
@@ -14,16 +14,13 @@ export const SUMMARY_SQL = `
     to_char(month, 'YYYY-MM') AS month,
     category,
     currency,
-    count(*)                                                           AS transactions,
-    coalesce(sum(amount_brl_cents) FILTER (WHERE amount_brl_cents > 0), 0) AS credits,
-    coalesce(sum(amount_brl_cents) FILTER (WHERE amount_brl_cents < 0), 0) AS debits,
-    coalesce(sum(amount_brl_cents), 0)                                 AS net,
-    coalesce(sum(amount_cents), 0)                                     AS net_original
-  FROM (
-    SELECT date_trunc('month', occurred_on) AS month, category, currency, amount_cents, amount_brl_cents
-    FROM transactions
-    WHERE import_id = $1
-  ) AS t
+    coalesce(sum(transactions), 0)                         AS transactions,
+    coalesce(sum(credits_brl_cents), 0)                    AS credits,
+    coalesce(sum(debits_brl_cents), 0)                     AS debits,
+    coalesce(sum(credits_brl_cents + debits_brl_cents), 0) AS net,
+    coalesce(sum(net_original_cents), 0)                   AS net_original
+  FROM import_summary_lines
+  WHERE import_id = $1
   GROUP BY GROUPING SETS ((month), (category), (currency), ())
   ORDER BY month NULLS FIRST, category NULLS FIRST, currency NULLS FIRST`;
 
@@ -32,15 +29,14 @@ export function csvReportSql(importIdLiteral: string): string {
   return `
     COPY (
       SELECT
-        to_char(date_trunc('month', occurred_on), 'YYYY-MM') AS month,
+        to_char(month, 'YYYY-MM')                                 AS month,
         category,
         currency,
-        count(*)                               AS transactions,
-        round(sum(amount_cents) / 100.0, 2)     AS amount_original,
-        round(sum(amount_brl_cents) / 100.0, 2) AS amount_brl
-      FROM transactions
+        transactions,
+        round(net_original_cents / 100.0, 2)                      AS amount_original,
+        round((credits_brl_cents + debits_brl_cents) / 100.0, 2) AS amount_brl
+      FROM import_summary_lines
       WHERE import_id = ${importIdLiteral}
-      GROUP BY 1, 2, 3
       ORDER BY 1, 2 NULLS FIRST, 3
     ) TO STDOUT WITH (FORMAT csv, HEADER)`;
 }

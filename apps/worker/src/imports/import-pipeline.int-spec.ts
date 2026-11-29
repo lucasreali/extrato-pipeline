@@ -6,6 +6,7 @@ import {
   createPool,
   type Database,
   importErrors,
+  importSummaryLines,
   imports,
   ptaxRates,
   runMigrations,
@@ -276,6 +277,55 @@ describe('Pipeline de importação com PostgreSQL real', () => {
     expect(rows.map((row) => row.rowNumber)).toEqual([1, 2, 3, 4, 6, 7]);
     const [finished] = await db.select().from(imports).where(eq(imports.id, id));
     expect(finished).toMatchObject({ status: 'completed', attempts: 2, processingToken: null });
+  });
+
+  it('calcula o resumo dos relatórios na conclusão, na mesma transação', async () => {
+    const content = [
+      'external_id,date,description,amount,currency,category',
+      'TX-1,2024-03-01,Salário,1000.00,BRL,renda',
+      'TX-2,2024-03-15,Mercado,-25.00,BRL,',
+      'TX-3,2024-03-20,Mercado,-75.00,BRL,',
+      'TX-4,2024-03-04,Hotel,-100.00,USD,viagem',
+    ].join('\n');
+    const { id, storageKey } = await createImport(content);
+
+    await processor.process(
+      { importId: id, storageKey, requestedAt: new Date().toISOString() },
+      FIRST_ATTEMPT,
+    );
+
+    const lines = await db
+      .select()
+      .from(importSummaryLines)
+      .where(eq(importSummaryLines.importId, id))
+      .orderBy(asc(importSummaryLines.currency), asc(importSummaryLines.category));
+    expect(lines).toEqual([
+      // Categoria nula agrupada como "sem categoria": TX-2 e TX-3 numa linha só.
+      expect.objectContaining({
+        month: '2024-03-01',
+        category: 'renda',
+        currency: 'BRL',
+        transactions: 1,
+        creditsBrlCents: 100_000,
+        debitsBrlCents: 0,
+      }),
+      expect.objectContaining({
+        month: '2024-03-01',
+        category: null,
+        currency: 'BRL',
+        transactions: 2,
+        creditsBrlCents: 0,
+        debitsBrlCents: -10_000,
+      }),
+      expect.objectContaining({
+        month: '2024-03-01',
+        category: 'viagem',
+        currency: 'USD',
+        transactions: 1,
+        debitsBrlCents: -52_000,
+        netOriginalCents: -10_000,
+      }),
+    ]);
   });
 
   it('marca a importação como falha quando o cabeçalho é inválido', async () => {

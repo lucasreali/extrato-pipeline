@@ -1,6 +1,7 @@
 /**
- * Mede a consulta do relatório (GET /imports/:id/report) com EXPLAIN (ANALYZE, BUFFERS)
- * em três cenários de índice e grava os planos em docs/explain/.
+ * Mede a agregação do resumo dos relatórios (a consulta pesada, que o worker roda uma vez ao
+ * concluir cada importação) com EXPLAIN (ANALYZE, BUFFERS) em três cenários de índice e grava
+ * os planos em docs/explain/.
  *
  * Cada cenário roda numa transação terminada em ROLLBACK: o índice em teste existe só
  * durante a medição e o banco volta ao estado original.
@@ -11,7 +12,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseArgs } from 'node:util';
 import pg from 'pg';
-import { SUMMARY_SQL } from '../apps/api/src/imports/reports/adapters/report-queries.ts';
+import { SUMMARY_AGGREGATION_SQL } from '../apps/worker/src/imports/adapters/summary-queries.ts';
 
 /** Índices secundários de `transactions` que os cenários removem antes de medir. */
 const SECONDARY_INDEXES = ['transactions_import_id_idx', 'transactions_report_covering_idx'];
@@ -129,7 +130,7 @@ async function main(): Promise<void> {
              FROM pg_index WHERE indrelid = 'transactions'::regclass AND NOT indisprimary`,
         );
 
-        const explain = `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${SUMMARY_SQL}`;
+        const explain = `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${SUMMARY_AGGREGATION_SQL}`;
         await client.query(explain, [importId]); // aquece o cache
         const results: ExplainResult[] = [];
         for (let run = 0; run < runs; run++) {
@@ -140,7 +141,7 @@ async function main(): Promise<void> {
           if (result) results.push(result);
         }
         const { rows: textPlan } = await client.query<{ 'QUERY PLAN': string }>(
-          `EXPLAIN (ANALYZE, BUFFERS) ${SUMMARY_SQL}`,
+          `EXPLAIN (ANALYZE, BUFFERS) ${SUMMARY_AGGREGATION_SQL}`,
           [importId],
         );
 
