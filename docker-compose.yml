@@ -9,6 +9,10 @@ x-app-env: &app-env
 services:
   postgres:
     image: postgres:18-alpine
+    # random_page_cost padrão (4) supõe disco magnético, em que leitura aleatória é cara.
+    # Em SSD, 1.1 é o usual; sem isso, o planner ignorava o índice de transactions(import_id)
+    # e lia a tabela inteira (ver README, "Otimização de queries").
+    command: ["postgres", "-c", "random_page_cost=1.1"]
     environment:
       POSTGRES_USER: extrato
       POSTGRES_PASSWORD: extrato

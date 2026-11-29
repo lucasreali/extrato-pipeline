@@ -7,6 +7,7 @@
  * durante a medição e o banco volta ao estado original.
  *
  * Uso: DATABASE_URL=postgres://... node scripts/explain-report.mts [--import-id <uuid>] [--runs 5]
+ *      [--out docs/explain] [--set random_page_cost=1.1]
  */
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -71,7 +72,13 @@ function median(values: number[]): number {
 
 async function main(): Promise<void> {
   const { values } = parseArgs({
-    options: { 'import-id': { type: 'string' }, runs: { type: 'string', default: '5' } },
+    options: {
+      'import-id': { type: 'string' },
+      runs: { type: 'string', default: '5' },
+      out: { type: 'string', default: path.join('docs', 'explain') },
+      /** Parâmetro do planner aplicado na sessão antes de medir, ex.: random_page_cost=1.1 */
+      set: { type: 'string', multiple: true },
+    },
   });
   const runs = Number(values.runs);
   const client = new pg.Client({
@@ -89,6 +96,15 @@ async function main(): Promise<void> {
         )
       ).rows[0]?.id;
     if (!importId) throw new Error('Nenhuma importação concluída encontrada; use --import-id');
+
+    for (const setting of values.set ?? []) {
+      const [name = '', value = ''] = setting.split('=');
+      if (!/^[a-z_]+$/.test(name) || !/^[\w.]+$/.test(value)) {
+        throw new Error(`--set inválido: ${setting}`);
+      }
+      await client.query(`SET ${name} = ${value}`);
+      console.log(`SET ${name} = ${value}`);
+    }
 
     // Estatísticas e mapa de visibilidade em dia: sem isso o planner e o index-only scan
     // trabalham com informação velha logo após uma carga em massa.
@@ -109,7 +125,7 @@ async function main(): Promise<void> {
       `transactions: ${info?.total} linhas (${info?.table_size}); importação medida: ${info?.target} linhas\n`,
     );
 
-    const outputDir = path.join('docs', 'explain');
+    const outputDir = values.out;
     await mkdir(outputDir, { recursive: true });
     const table: string[] = [
       '| Cenário | Nó de leitura | Execução (mediana) | Buffers lidos | Heap fetches | Tamanho do índice |',

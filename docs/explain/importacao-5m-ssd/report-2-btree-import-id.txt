@@ -1,0 +1,32 @@
+-- B-tree (import_id)
+-- CREATE INDEX transactions_import_id_idx ON transactions (import_id)
+
+Finalize GroupAggregate  (cost=1086680.49..1101582.05 rows=40880 width=137) (actual time=2912.346..2925.971 rows=1536.00 loops=1)
+  Group Key: ((date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date), category, currency
+  Buffers: shared hit=3900 read=695292
+  ->  Gather Merge  (cost=1086680.49..1098107.25 rows=98112 width=121) (actual time=2912.316..2922.985 rows=4608.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=3900 read=695292
+        ->  Sort  (cost=1085680.47..1085782.67 rows=40880 width=121) (actual time=2891.314..2891.429 rows=1536.00 loops=3)
+              Sort Key: ((date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date), category, currency
+              Sort Method: quicksort  Memory: 245kB
+              Buffers: shared hit=3900 read=695292
+              Worker 0:  Sort Method: quicksort  Memory: 245kB
+              Worker 1:  Sort Method: quicksort  Memory: 245kB
+              ->  Partial HashAggregate  (cost=1048450.14..1080993.29 rows=40880 width=121) (actual time=2889.488..2890.048 rows=1536.00 loops=3)
+                    Group Key: (date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date, category, currency
+                    Planned Partitions: 4  Batches: 1  Memory Usage: 1041kB
+                    Buffers: shared hit=3854 read=695292
+                    Worker 0:  Batches: 1  Memory Usage: 1041kB
+                    Worker 1:  Batches: 1  Memory Usage: 1041kB
+                    ->  Parallel Seq Scan on transactions  (cost=0.00..928039.32 rows=2017354 width=33) (actual time=1925.429..2510.184 rows=1664981.67 loops=3)
+                          Filter: (import_id = '5da8951b-20ce-45aa-8e61-4cde79beca31'::uuid)
+                          Rows Removed by Filter: 12015861
+                          Buffers: shared hit=3854 read=695292
+Planning Time: 0.125 ms
+JIT:
+  Functions: 36
+  Options: Inlining true, Optimization true, Expressions true, Deforming true
+  Timing: Generation 4.381 ms (Deform 1.173 ms), Inlining 182.908 ms, Optimization 222.178 ms, Emission 281.187 ms, Total 690.654 ms
+Execution Time: 2928.667 ms

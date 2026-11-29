@@ -1,0 +1,31 @@
+-- Sem índice
+
+Finalize GroupAggregate  (cost=969046.03..983947.59 rows=40880 width=136) (actual time=1041.258..1049.963 rows=1536.00 loops=1)
+  Group Key: ((date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date), category, currency
+  Buffers: shared hit=1738 read=697454
+  ->  Gather Merge  (cost=969046.03..980472.79 rows=98112 width=120) (actual time=1041.235..1047.791 rows=4608.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=1738 read=697454
+        ->  Sort  (cost=968046.00..968148.20 rows=40880 width=120) (actual time=1031.584..1031.661 rows=1536.00 loops=3)
+              Sort Key: ((date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date), category, currency
+              Sort Method: quicksort  Memory: 244kB
+              Buffers: shared hit=1738 read=697454
+              Worker 0:  Sort Method: quicksort  Memory: 244kB
+              Worker 1:  Sort Method: quicksort  Memory: 244kB
+              ->  Partial HashAggregate  (cost=955780.06..962398.28 rows=40880 width=120) (actual time=1030.185..1030.612 rows=1536.00 loops=3)
+                    Group Key: (date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date, category, currency
+                    Planned Partitions: 4  Batches: 1  Memory Usage: 1041kB
+                    Buffers: shared hit=1692 read=697454
+                    Worker 0:  Batches: 1  Memory Usage: 1041kB
+                    Worker 1:  Batches: 1  Memory Usage: 1041kB
+                    ->  Parallel Seq Scan on transactions  (cost=0.00..915998.98 rows=409323 width=32) (actual time=862.990..975.772 rows=333012.67 loops=3)
+                          Filter: (import_id = '4df05673-141a-4856-9b7d-6f72b3dadbef'::uuid)
+                          Rows Removed by Filter: 13347830
+                          Buffers: shared hit=1692 read=697454
+Planning Time: 0.078 ms
+JIT:
+  Functions: 36
+  Options: Inlining true, Optimization true, Expressions true, Deforming true
+  Timing: Generation 2.018 ms (Deform 0.588 ms), Inlining 103.086 ms, Optimization 121.258 ms, Emission 149.334 ms, Total 375.696 ms
+Execution Time: 1050.858 ms

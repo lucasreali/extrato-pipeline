@@ -1,0 +1,31 @@
+-- Sem índice
+
+Finalize GroupAggregate  (cost=1086667.49..1101569.05 rows=40880 width=137) (actual time=2111.918..2125.500 rows=1536.00 loops=1)
+  Group Key: ((date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date), category, currency
+  Buffers: shared hit=1738 read=697454
+  ->  Gather Merge  (cost=1086667.49..1098094.25 rows=98112 width=121) (actual time=2111.893..2122.161 rows=4608.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=1738 read=697454
+        ->  Sort  (cost=1085667.46..1085769.66 rows=40880 width=121) (actual time=2095.380..2095.486 rows=1536.00 loops=3)
+              Sort Key: ((date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date), category, currency
+              Sort Method: quicksort  Memory: 245kB
+              Buffers: shared hit=1738 read=697454
+              Worker 0:  Sort Method: quicksort  Memory: 245kB
+              Worker 1:  Sort Method: quicksort  Memory: 245kB
+              ->  Partial HashAggregate  (cost=1048438.21..1080980.29 rows=40880 width=121) (actual time=2093.167..2093.858 rows=1536.00 loops=3)
+                    Group Key: (date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date, category, currency
+                    Planned Partitions: 4  Batches: 1  Memory Usage: 1041kB
+                    Buffers: shared hit=1692 read=697454
+                    Worker 0:  Batches: 1  Memory Usage: 1041kB
+                    Worker 1:  Batches: 1  Memory Usage: 1041kB
+                    ->  Parallel Seq Scan on transactions  (cost=0.00..928031.51 rows=2017285 width=33) (actual time=1020.534..1674.171 rows=1664981.67 loops=3)
+                          Filter: (import_id = '5da8951b-20ce-45aa-8e61-4cde79beca31'::uuid)
+                          Rows Removed by Filter: 12015861
+                          Buffers: shared hit=1692 read=697454
+Planning Time: 0.113 ms
+JIT:
+  Functions: 36
+  Options: Inlining true, Optimization true, Expressions true, Deforming true
+  Timing: Generation 3.584 ms (Deform 1.058 ms), Inlining 178.542 ms, Optimization 218.559 ms, Emission 257.561 ms, Total 658.246 ms
+Execution Time: 2126.915 ms

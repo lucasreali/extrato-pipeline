@@ -1,0 +1,29 @@
+-- Cobertura (import_id, occurred_on) INCLUDE (...)
+-- CREATE INDEX transactions_report_covering_idx ON transactions (import_id, occurred_on) INCLUDE (category, currency, amount_cents, amount_brl_cents)
+
+Finalize GroupAggregate  (cost=61394.50..76296.05 rows=40880 width=137) (actual time=333.870..351.317 rows=1536.00 loops=1)
+  Group Key: ((date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date), category, currency
+  Buffers: shared hit=12535
+  ->  Gather Merge  (cost=61394.50..72821.25 rows=98112 width=121) (actual time=333.830..346.735 rows=4603.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=12535
+        ->  Sort  (cost=60394.47..60496.67 rows=40880 width=121) (actual time=308.884..309.111 rows=1534.33 loops=3)
+              Sort Key: ((date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date), category, currency
+              Sort Method: quicksort  Memory: 244kB
+              Buffers: shared hit=12535
+              Worker 0:  Sort Method: quicksort  Memory: 243kB
+              Worker 1:  Sort Method: quicksort  Memory: 243kB
+              ->  Partial HashAggregate  (cost=48299.12..55707.30 rows=40880 width=121) (actual time=305.725..307.098 rows=1534.33 loops=3)
+                    Group Key: (date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date, category, currency
+                    Planned Partitions: 4  Batches: 1  Memory Usage: 1041kB
+                    Buffers: shared hit=12489
+                    Worker 0:  Batches: 1  Memory Usage: 1041kB
+                    Worker 1:  Batches: 1  Memory Usage: 1041kB
+                    ->  Parallel Index Only Scan using transactions_report_covering_idx on transactions  (cost=0.56..23903.95 rows=408715 width=33) (actual time=0.049..180.857 rows=333012.67 loops=3)
+                          Index Cond: (import_id = '4df05673-141a-4856-9b7d-6f72b3dadbef'::uuid)
+                          Heap Fetches: 0
+                          Index Searches: 1
+                          Buffers: shared hit=12489
+Planning Time: 0.196 ms
+Execution Time: 352.069 ms

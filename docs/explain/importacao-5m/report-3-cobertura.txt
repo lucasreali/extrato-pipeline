@@ -1,0 +1,33 @@
+-- Cobertura (import_id, occurred_on) INCLUDE (...)
+-- CREATE INDEX transactions_report_covering_idx ON transactions (import_id, occurred_on) INCLUDE (category, currency, amount_cents, amount_brl_cents)
+
+Finalize GroupAggregate  (cost=524047.35..538948.91 rows=40880 width=137) (actual time=774.896..783.674 rows=1536.00 loops=1)
+  Group Key: ((date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date), category, currency
+  Buffers: shared hit=6609 read=43150
+  ->  Gather Merge  (cost=524047.35..535474.11 rows=98112 width=121) (actual time=774.882..781.720 rows=4608.00 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        Buffers: shared hit=6609 read=43150
+        ->  Sort  (cost=523047.33..523149.53 rows=40880 width=121) (actual time=764.842..764.910 rows=1536.00 loops=3)
+              Sort Key: ((date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date), category, currency
+              Sort Method: quicksort  Memory: 245kB
+              Buffers: shared hit=6609 read=43150
+              Worker 0:  Sort Method: quicksort  Memory: 245kB
+              Worker 1:  Sort Method: quicksort  Memory: 245kB
+              ->  Partial HashAggregate  (cost=482596.64..517259.60 rows=40880 width=121) (actual time=763.627..764.022 rows=1536.00 loops=3)
+                    Group Key: (date_trunc('month'::text, (occurred_on)::timestamp with time zone))::date, category, currency
+                    Planned Partitions: 4  Batches: 1  Memory Usage: 1041kB
+                    Buffers: shared hit=6563 read=43150
+                    Worker 0:  Batches: 1  Memory Usage: 1041kB
+                    Worker 1:  Batches: 1  Memory Usage: 1041kB
+                    ->  Parallel Index Only Scan using transactions_report_covering_idx on transactions  (cost=0.56..256529.33 rows=2153022 width=33) (actual time=132.320..533.861 rows=1664981.67 loops=3)
+                          Index Cond: (import_id = '747adbad-9598-4f59-aa9e-4444cb7fbbcb'::uuid)
+                          Heap Fetches: 0
+                          Index Searches: 1
+                          Buffers: shared hit=6563 read=43150
+Planning Time: 0.098 ms
+JIT:
+  Functions: 30
+  Options: Inlining true, Optimization true, Expressions true, Deforming true
+  Timing: Generation 1.819 ms (Deform 0.314 ms), Inlining 108.082 ms, Optimization 130.621 ms, Emission 158.201 ms, Total 398.721 ms
+Execution Time: 784.509 ms
