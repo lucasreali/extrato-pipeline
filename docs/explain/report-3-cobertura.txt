@@ -1,0 +1,25 @@
+-- Cobertura (import_id, occurred_on) INCLUDE (...)
+-- CREATE INDEX transactions_report_covering_idx ON transactions (import_id, occurred_on) INCLUDE (category, currency, amount_cents, amount_brl_cents)
+
+Sort  (cost=129955.62..129957.48 rows=746 width=350) (actual time=708.767..708.770 rows=41.00 loops=1)
+  Sort Key: (to_char((date_trunc('month'::text, (transactions.occurred_on)::timestamp with time zone)), 'YYYY-MM'::text)) NULLS FIRST, transactions.category NULLS FIRST, transactions.currency NULLS FIRST
+  Sort Method: quicksort  Memory: 28kB
+  Buffers: shared hit=10097
+  ->  MixedAggregate  (cost=0.56..129920.02 rows=746 width=350) (actual time=708.654..708.694 rows=41.00 loops=1)
+        Hash Key: date_trunc('month'::text, (transactions.occurred_on)::timestamp with time zone)
+        Hash Key: transactions.category
+        Hash Key: transactions.currency
+        Group Key: ()
+        Batches: 1  Memory Usage: 81kB
+        Buffers: shared hit=10097
+        ->  Index Only Scan using transactions_report_covering_idx on transactions  (cost=0.56..52467.78 rows=999095 width=186) (actual time=13.938..261.866 rows=999038.00 loops=1)
+              Index Cond: (import_id = '4df05673-141a-4856-9b7d-6f72b3dadbef'::uuid)
+              Heap Fetches: 0
+              Index Searches: 1
+              Buffers: shared hit=10097
+Planning Time: 0.197 ms
+JIT:
+  Functions: 19
+  Options: Inlining false, Optimization false, Expressions true, Deforming true
+  Timing: Generation 1.363 ms (Deform 0.291 ms), Inlining 0.000 ms, Optimization 0.377 ms, Emission 13.574 ms, Total 15.314 ms
+Execution Time: 710.380 ms

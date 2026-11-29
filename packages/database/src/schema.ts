@@ -41,29 +41,37 @@ export const imports = pgTable('imports', {
 
 /**
  * Tabela de alto volume, populada via COPY.
- * Sem índices secundários por enquanto: eles entram na fase de otimização,
- * com EXPLAIN ANALYZE antes/depois.
+ *
+ * Um único índice secundário, (import_id): toda consulta é por importação. Medido com
+ * EXPLAIN ANALYZE em docs/explain/ (scripts/explain-report.mts): um índice de cobertura
+ * com INCLUDE seria 10x maior e quase não ganharia tempo, porque o custo passa a ser a
+ * agregação. Índices encarecem cada COPY, então só entra o que se paga.
  */
-export const transactions = pgTable('transactions', {
-  id: bigint('id', { mode: 'number' }).primaryKey().generatedAlwaysAsIdentity(),
-  importId: uuid('import_id')
-    .notNull()
-    .references(() => imports.id, { onDelete: 'cascade' }),
-  /** Posição da linha de dados no arquivo (1 = primeira linha após o cabeçalho). */
-  rowNumber: integer('row_number').notNull(),
-  externalId: varchar('external_id', { length: 64 }).notNull(),
-  occurredOn: date('occurred_on', { mode: 'string' }).notNull(),
-  description: text('description').notNull(),
-  amountCents: bigint('amount_cents', { mode: 'number' }).notNull(),
-  currency: char('currency', { length: 3 }).notNull(),
-  category: varchar('category', { length: 64 }),
-  /** Valor em centavos de real. Para BRL é igual a `amount_cents`. */
-  amountBrlCents: bigint('amount_brl_cents', { mode: 'number' }).notNull(),
-  /** PTAX de venda usada na conversão (reais por unidade). Nulo para BRL. */
-  ptaxRate: numeric('ptax_rate', { precision: 18, scale: 8 }),
-  /** Dia da cotação usada; difere de `occurred_on` em fins de semana e feriados. */
-  ptaxQuotedOn: date('ptax_quoted_on', { mode: 'string' }),
-});
+export const transactions = pgTable(
+  'transactions',
+  {
+    id: bigint('id', { mode: 'number' }).primaryKey().generatedAlwaysAsIdentity(),
+    importId: uuid('import_id')
+      .notNull()
+      .references(() => imports.id, { onDelete: 'cascade' }),
+    /** Posição da linha de dados no arquivo (1 = primeira linha após o cabeçalho). */
+    rowNumber: integer('row_number').notNull(),
+    externalId: varchar('external_id', { length: 64 }).notNull(),
+    occurredOn: date('occurred_on', { mode: 'string' }).notNull(),
+    description: text('description').notNull(),
+    amountCents: bigint('amount_cents', { mode: 'number' }).notNull(),
+    currency: char('currency', { length: 3 }).notNull(),
+    category: varchar('category', { length: 64 }),
+    /** Valor em centavos de real. Para BRL é igual a `amount_cents`. */
+    amountBrlCents: bigint('amount_brl_cents', { mode: 'number' }).notNull(),
+    /** PTAX de venda usada na conversão (reais por unidade). Nulo para BRL. */
+    ptaxRate: numeric('ptax_rate', { precision: 18, scale: 8 }),
+    /** Dia da cotação usada; difere de `occurred_on` em fins de semana e feriados. */
+    ptaxQuotedOn: date('ptax_quoted_on', { mode: 'string' }),
+  },
+  // Também atende o ON DELETE CASCADE de imports, que sem ele varreria a tabela inteira.
+  (table) => [index('transactions_import_id_idx').on(table.importId)],
+);
 
 /** Uma linha por campo inválido: uma linha do CSV com 3 problemas gera 3 registros. */
 export const importErrors = pgTable(

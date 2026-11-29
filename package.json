@@ -15,12 +15,15 @@
     "test:integration": "vitest run --project integration",
     "db:generate": "pnpm --filter @extrato/database db:generate",
     "generate:csv": "node scripts/generate-csv.mts",
-    "lint:ci": "biome ci --error-on-warnings --reporter=github ."
+    "lint:ci": "biome ci --error-on-warnings --reporter=github .",
+    "explain:report": "node scripts/explain-report.mts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
     "@types/node": "^24.19.4",
+    "@types/pg": "^8.23.1",
     "csv-parse": "^7.0.3",
+    "pg": "^8.23.1",
     "typescript": "~6.0.3",
     "vitest": "^5.1.2"
   }

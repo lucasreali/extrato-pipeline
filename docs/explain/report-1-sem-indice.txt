@@ -1,0 +1,23 @@
+-- Sem índice
+
+Sort  (cost=461712.17..461714.03 rows=746 width=350) (actual time=1959.110..1959.112 rows=41.00 loops=1)
+  Sort Key: (to_char((date_trunc('month'::text, (transactions.occurred_on)::timestamp with time zone)), 'YYYY-MM'::text)) NULLS FIRST, transactions.category NULLS FIRST, transactions.currency NULLS FIRST
+  Sort Method: quicksort  Memory: 28kB
+  Buffers: shared hit=7803 read=213869
+  ->  MixedAggregate  (cost=0.00..461676.57 rows=746 width=350) (actual time=1959.049..1959.078 rows=41.00 loops=1)
+        Hash Key: date_trunc('month'::text, (transactions.occurred_on)::timestamp with time zone)
+        Hash Key: transactions.category
+        Hash Key: transactions.currency
+        Group Key: ()
+        Batches: 1  Memory Usage: 81kB
+        Buffers: shared hit=7803 read=213869
+        ->  Seq Scan on transactions  (cost=0.00..384243.94 rows=998842 width=186) (actual time=573.816..1438.701 rows=999038.00 loops=1)
+              Filter: (import_id = '4df05673-141a-4856-9b7d-6f72b3dadbef'::uuid)
+              Rows Removed by Filter: 12010009
+              Buffers: shared hit=7803 read=213869
+Planning Time: 0.116 ms
+JIT:
+  Functions: 21
+  Options: Inlining false, Optimization false, Expressions true, Deforming true
+  Timing: Generation 1.085 ms (Deform 0.338 ms), Inlining 0.000 ms, Optimization 0.443 ms, Emission 17.029 ms, Total 18.558 ms
+Execution Time: 1960.346 ms

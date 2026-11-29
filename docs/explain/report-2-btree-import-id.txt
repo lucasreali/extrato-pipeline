@@ -1,0 +1,28 @@
+-- B-tree (import_id)
+-- CREATE INDEX transactions_import_id_idx ON transactions (import_id)
+
+Sort  (cost=450764.66..450766.52 rows=746 width=350) (actual time=350.941..350.942 rows=41.00 loops=1)
+  Sort Key: (to_char((date_trunc('month'::text, (transactions.occurred_on)::timestamp with time zone)), 'YYYY-MM'::text)) NULLS FIRST, transactions.category NULLS FIRST, transactions.currency NULLS FIRST
+  Sort Method: quicksort  Memory: 28kB
+  Buffers: shared read=17882
+  ->  MixedAggregate  (cost=11183.42..450729.06 rows=746 width=350) (actual time=350.896..350.915 rows=41.00 loops=1)
+        Hash Key: date_trunc('month'::text, (transactions.occurred_on)::timestamp with time zone)
+        Hash Key: transactions.category
+        Hash Key: transactions.currency
+        Group Key: ()
+        Batches: 1  Memory Usage: 81kB
+        Buffers: shared read=17882
+        ->  Bitmap Heap Scan on transactions  (cost=11183.42..373276.82 rows=999095 width=186) (actual time=14.770..150.368 rows=999038.00 loops=1)
+              Recheck Cond: (import_id = '4df05673-141a-4856-9b7d-6f72b3dadbef'::uuid)
+              Heap Blocks: exact=17025
+              Buffers: shared read=17882
+              ->  Bitmap Index Scan on transactions_import_id_idx  (cost=0.00..10933.65 rows=999095 width=0) (actual time=8.237..8.237 rows=999038.00 loops=1)
+                    Index Cond: (import_id = '4df05673-141a-4856-9b7d-6f72b3dadbef'::uuid)
+                    Index Searches: 1
+                    Buffers: shared read=857
+Planning Time: 0.076 ms
+JIT:
+  Functions: 21
+  Options: Inlining false, Optimization false, Expressions true, Deforming true
+  Timing: Generation 0.510 ms (Deform 0.162 ms), Inlining 0.000 ms, Optimization 0.171 ms, Emission 5.035 ms, Total 5.716 ms
+Execution Time: 351.618 ms
