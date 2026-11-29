@@ -17,7 +17,8 @@
     "generate:csv": "node scripts/generate-csv.mts",
     "lint:ci": "biome ci --error-on-warnings --reporter=github .",
     "explain:report": "node scripts/explain-report.mts",
-    "benchmark": "node scripts/benchmark.mts"
+    "benchmark": "node scripts/benchmark.mts",
+    "replay:dlq": "docker compose run --rm --no-deps worker node dist/cli/replay-dlq.js"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",

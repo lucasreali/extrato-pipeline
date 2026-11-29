@@ -22,7 +22,10 @@ import { type Pool } from 'pg';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { loadWorkerConfig } from '../config/worker.config';
 import { createWorkerApp } from '../create-worker-app';
+import { DrizzleImportReplayRepository } from '../imports/adapters/drizzle-import-replay.repository';
+import { DeadLetterReplayer } from './dead-letter-replayer';
 import { RETRY_COUNT_HEADER } from './import-message.router';
+import { buildImportQueueTopology } from './import-queue-topology';
 
 /**
  * Fluxo completo com RabbitMQ e Postgres reais e o worker Nest de verdade.
@@ -205,6 +208,48 @@ describe('Retry e DLQ com RabbitMQ real', () => {
     expect(JSON.parse(deadLetter.content.toString())).toMatchObject({ data: { importId: id } });
     expect(deadLetter.properties.headers).toMatchObject({ [RETRY_COUNT_HEADER]: 2 });
     expect(String(deadLetter.properties.headers?.['x-dead-letter-reason'])).toContain('CHF');
+  });
+
+  it('reprocessa a DLQ depois que a API volta, retomando do checkpoint sem duplicar', async () => {
+    ptaxApi.failuresLeft.set('GBP', Number.POSITIVE_INFINITY);
+    // Lotes de 2: o 1º lote (BRL) é gravado; o 2º precisa de GBP e falha em todas as tentativas.
+    const id = await createImport([
+      'TX-1,2024-03-01,a,1.00,BRL',
+      'TX-2,2024-03-01,b,1.00,BRL',
+      'TX-3,2024-03-01,c,10.00,GBP',
+      'TX-4,2024-03-01,d,1.00,BRL',
+    ]);
+    publish({ importId: id, storageKey: `${id}.csv`, requestedAt: new Date().toISOString() });
+
+    const failed = await waitForFinalStatus(id);
+    expect(failed).toMatchObject({ status: 'failed', attempts: 3, totalRows: 2 });
+    for (let elapsed = 0; elapsed < 10_000; elapsed += 100) {
+      if ((await channel.checkQueue(`${QUEUE}.dlq`)).messageCount > 0) break;
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+
+    // A API volta; o operador roda o comando de reprocessamento.
+    ptaxApi.failuresLeft.set('GBP', 0);
+    const confirmChannel = await amqp.createConfirmChannel();
+    const replayer = new DeadLetterReplayer(
+      confirmChannel,
+      new DrizzleImportReplayRepository(db),
+      buildImportQueueTopology(QUEUE, [200, 400]),
+    );
+    const report = await replayer.replay({ dryRun: false, importId: id });
+    await confirmChannel.close();
+
+    expect(report).toEqual([expect.objectContaining({ importId: id, outcome: 'reprocessada' })]);
+    const finished = await waitForFinalStatus(id);
+    expect(finished).toMatchObject({
+      status: 'completed',
+      attempts: 4,
+      totalRows: 4,
+      validRows: 4,
+    });
+    const stored = await db.select().from(transactions).where(eq(transactions.importId, id));
+    expect(stored.map((row) => row.rowNumber).sort()).toEqual([1, 2, 3, 4]);
+    expect((await channel.checkQueue(`${QUEUE}.dlq`)).messageCount).toBe(0);
   });
 
   it('mensagem com payload inválido vai direto para a DLQ', async () => {
