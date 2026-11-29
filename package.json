@@ -16,7 +16,8 @@
     "db:generate": "pnpm --filter @extrato/database db:generate",
     "generate:csv": "node scripts/generate-csv.mts",
     "lint:ci": "biome ci --error-on-warnings --reporter=github .",
-    "explain:report": "node scripts/explain-report.mts"
+    "explain:report": "node scripts/explain-report.mts",
+    "benchmark": "node scripts/benchmark.mts"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.9",
