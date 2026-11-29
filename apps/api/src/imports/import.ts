@@ -57,10 +57,3 @@ export class ImportNotFoundError extends Error {
     this.name = 'ImportNotFoundError';
   }
 }
-
-export class EventPublishError extends Error {
-  constructor(cause: unknown) {
-    super('Não foi possível enfileirar a importação', { cause });
-    this.name = 'EventPublishError';
-  }
-}

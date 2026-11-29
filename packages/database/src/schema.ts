@@ -1,10 +1,12 @@
 import { IMPORT_STATUSES } from '@extrato/domain';
+import { sql } from 'drizzle-orm';
 import {
   bigint,
   char,
   date,
   index,
   integer,
+  jsonb,
   numeric,
   pgEnum,
   pgTable,
@@ -143,3 +145,26 @@ export const ptaxRates = pgTable(
 
 export type ImportRow = typeof imports.$inferSelect;
 export type NewImportRow = typeof imports.$inferInsert;
+
+/**
+ * Outbox transacional: o evento é gravado na mesma transação que a importação. Um relay
+ * na api publica os pendentes no RabbitMQ e marca `published_at`. Se o broker estiver fora,
+ * o upload continua sendo aceito e o evento sai quando ele voltar. Nada se perde entre
+ * "gravei no banco" e "publiquei na fila".
+ */
+export const outboxEvents = pgTable(
+  'outbox_events',
+  {
+    id: bigint('id', { mode: 'number' }).primaryKey().generatedAlwaysAsIdentity(),
+    eventType: varchar('event_type', { length: 64 }).notNull(),
+    payload: jsonb('payload').notNull(),
+    createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
+    publishedAt: timestamp('published_at', { withTimezone: true }),
+    attempts: integer('attempts').notNull().default(0),
+    lastError: text('last_error'),
+  },
+  // Índice parcial: só os pendentes, que são poucos. É o que o relay consulta a cada ciclo.
+  (table) => [index('outbox_events_pending_idx').on(table.id).where(sql`published_at IS NULL`)],
+);
+
+export type OutboxEventRow = typeof outboxEvents.$inferSelect;

@@ -1,10 +1,11 @@
 import { Readable } from 'node:stream';
-import { type ImportRequestedEvent } from '@extrato/domain';
+import { IMPORT_REQUESTED_PATTERN } from '@extrato/domain';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { type OutboxRelay } from '../outbox/outbox.relay';
+import { type NewOutboxEvent } from '../outbox/outbox-event';
 import { FileStorage, type StoredFile, UploadTooLargeError } from '../storage/file-storage';
 import {
   EmptyUploadError,
-  EventPublishError,
   type Import,
   type ImportErrorsPage,
   ImportNotFoundError,
@@ -13,7 +14,6 @@ import {
 } from './import';
 import { ImportsService } from './imports.service';
 import { ImportRepository } from './ports/import.repository';
-import { ImportEventPublisher } from './ports/import-event.publisher';
 
 class InMemoryFileStorage extends FileStorage {
   readonly files = new Map<string, string>();
@@ -38,8 +38,10 @@ class InMemoryFileStorage extends FileStorage {
 
 class InMemoryImportRepository extends ImportRepository {
   readonly imports = new Map<string, Import>();
+  readonly outbox: NewOutboxEvent[] = [];
 
-  async create(newImport: NewImport): Promise<Import> {
+  async createWithEvent(newImport: NewImport, event: NewOutboxEvent): Promise<Import> {
+    this.outbox.push(event);
     const created: Import = {
       id: newImport.id,
       originalFilename: newImport.originalFilename,
@@ -68,41 +70,30 @@ class InMemoryImportRepository extends ImportRepository {
     this.errorPages.push({ importId, page });
     return { items: [], nextCursor: null };
   }
-
-  async markFailed(importId: string, errorMessage: string): Promise<void> {
-    const found = this.imports.get(importId);
-    if (found) {
-      this.imports.set(importId, { ...found, status: 'failed', errorMessage });
-    }
-  }
 }
 
-class RecordingPublisher extends ImportEventPublisher {
-  readonly published: ImportRequestedEvent[] = [];
-  shouldFail = false;
-
-  async publishImportRequested(event: ImportRequestedEvent): Promise<void> {
-    if (this.shouldFail) {
-      throw new Error('broker indisponível');
-    }
-    this.published.push(event);
+/** Só conta os avisos: a publicação em si é responsabilidade do relay, testada à parte. */
+class CountingRelay {
+  notifications = 0;
+  notify(): void {
+    this.notifications++;
   }
 }
 
 describe('ImportsService', () => {
   let storage: InMemoryFileStorage;
   let repository: InMemoryImportRepository;
-  let publisher: RecordingPublisher;
+  let relay: CountingRelay;
   let service: ImportsService;
 
   beforeEach(() => {
     storage = new InMemoryFileStorage();
     repository = new InMemoryImportRepository();
-    publisher = new RecordingPublisher();
-    service = new ImportsService(storage, repository, publisher);
+    relay = new CountingRelay();
+    service = new ImportsService(storage, repository, relay as unknown as OutboxRelay);
   });
 
-  it('grava o arquivo, registra a importação como pending e publica o evento', async () => {
+  it('grava o arquivo e registra importação e evento do outbox juntos', async () => {
     const created = await service.createImport(Readable.from(['a,b\n', '1,2\n']), 'extrato.csv');
 
     expect(created).toMatchObject({
@@ -111,13 +102,22 @@ describe('ImportsService', () => {
       sizeBytes: 8,
     });
     expect(storage.files.get(`${created.id}.csv`)).toBe('a,b\n1,2\n');
-    expect(publisher.published).toEqual([
+    expect(repository.outbox).toEqual([
       {
-        importId: created.id,
-        storageKey: `${created.id}.csv`,
-        requestedAt: '2024-03-15T10:00:00.000Z',
+        eventType: IMPORT_REQUESTED_PATTERN,
+        payload: {
+          importId: created.id,
+          storageKey: `${created.id}.csv`,
+          requestedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/),
+        },
       },
     ]);
+  });
+
+  it('avisa o relay para publicar já, sem esperar a publicação', async () => {
+    await service.createImport(Readable.from(['a\n']), null);
+
+    expect(relay.notifications).toBe(1);
   });
 
   it('rejeita arquivo vazio e não deixa lixo no armazenamento', async () => {
@@ -126,7 +126,8 @@ describe('ImportsService', () => {
     );
     expect(storage.files.size).toBe(0);
     expect(repository.imports.size).toBe(0);
-    expect(publisher.published).toHaveLength(0);
+    expect(repository.outbox).toHaveLength(0);
+    expect(relay.notifications).toBe(0);
   });
 
   it('não registra nada quando o upload passa do limite', async () => {
@@ -136,19 +137,6 @@ describe('ImportsService', () => {
       UploadTooLargeError,
     );
     expect(repository.imports.size).toBe(0);
-  });
-
-  it('marca a importação como failed quando não consegue publicar o evento', async () => {
-    publisher.shouldFail = true;
-
-    await expect(service.createImport(Readable.from(['a\n']), null)).rejects.toBeInstanceOf(
-      EventPublishError,
-    );
-    const [stored] = repository.imports.values();
-    expect(stored).toMatchObject({
-      status: 'failed',
-      errorMessage: 'Falha ao enfileirar a importação',
-    });
   });
 
   it('lança ImportNotFoundError para id desconhecido', async () => {

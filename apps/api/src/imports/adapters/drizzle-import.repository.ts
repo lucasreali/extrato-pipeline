@@ -1,6 +1,14 @@
-import { DATABASE, type Database, type ImportRow, importErrors, imports } from '@extrato/database';
+import {
+  DATABASE,
+  type Database,
+  type ImportRow,
+  importErrors,
+  imports,
+  outboxEvents,
+} from '@extrato/database';
 import { Inject, Injectable } from '@nestjs/common';
 import { and, asc, eq, gt } from 'drizzle-orm';
+import { type NewOutboxEvent } from '../../outbox/outbox-event';
 import { type Import, type ImportErrorsPage, type NewImport, type PageRequest } from '../import';
 import { ImportRepository } from '../ports/import.repository';
 
@@ -10,12 +18,19 @@ export class DrizzleImportRepository extends ImportRepository {
     super();
   }
 
-  async create(newImport: NewImport): Promise<Import> {
-    const [created] = await this.db.insert(imports).values(newImport).returning();
-    if (!created) {
-      throw new Error('INSERT em imports não retornou linha');
-    }
-    return toImport(created);
+  /**
+   * Outbox transacional: importação e evento entram juntos ou nenhum entra. Não existe
+   * mais o caso "gravei a importação mas não consegui enfileirar".
+   */
+  async createWithEvent(newImport: NewImport, event: NewOutboxEvent): Promise<Import> {
+    return this.db.transaction(async (tx) => {
+      const [created] = await tx.insert(imports).values(newImport).returning();
+      if (!created) {
+        throw new Error('INSERT em imports não retornou linha');
+      }
+      await tx.insert(outboxEvents).values(event);
+      return toImport(created);
+    });
   }
 
   async findById(importId: string): Promise<Import | null> {
@@ -50,13 +65,6 @@ export class DrizzleImportRepository extends ImportRepository {
       items: items.map(({ id: _id, ...error }) => error),
       nextCursor: hasMore && last ? String(last.id) : null,
     };
-  }
-
-  async markFailed(importId: string, errorMessage: string): Promise<void> {
-    await this.db
-      .update(imports)
-      .set({ status: 'failed', errorMessage, finishedAt: new Date() })
-      .where(eq(imports.id, importId));
   }
 }
 

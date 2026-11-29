@@ -3,11 +3,14 @@ import {
   createPool,
   type Database,
   importErrors,
+  outboxEvents,
   runMigrations,
 } from '@extrato/database';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { DrizzleImportRepository } from './drizzle-import.repository';
+
+const EVENT = { eventType: 'import.requested', payload: { teste: true } };
 
 describe('DrizzleImportRepository com PostgreSQL real', () => {
   let container: StartedPostgreSqlContainer;
@@ -29,12 +32,15 @@ describe('DrizzleImportRepository com PostgreSQL real', () => {
   });
 
   it('cria a importação sem expor storage_key nem token de fencing', async () => {
-    const created = await repository.create({
-      id: crypto.randomUUID(),
-      storageKey: 'segredo.csv',
-      originalFilename: 'extrato.csv',
-      sizeBytes: 10,
-    });
+    const created = await repository.createWithEvent(
+      {
+        id: crypto.randomUUID(),
+        storageKey: 'segredo.csv',
+        originalFilename: 'extrato.csv',
+        sizeBytes: 10,
+      },
+      EVENT,
+    );
 
     expect(created).toMatchObject({
       status: 'pending',
@@ -45,15 +51,52 @@ describe('DrizzleImportRepository com PostgreSQL real', () => {
     expect(created).not.toHaveProperty('processingToken');
   });
 
+  it('grava a importação e o evento do outbox na mesma transação', async () => {
+    const id = crypto.randomUUID();
+    await repository.createWithEvent(
+      { id, storageKey: 'k', originalFilename: null, sizeBytes: 1 },
+      { eventType: 'import.requested', payload: { importId: id } },
+    );
+
+    const events = await db.select().from(outboxEvents);
+    expect(
+      events.filter((event) => (event.payload as { importId?: string }).importId === id),
+    ).toEqual([
+      expect.objectContaining({ eventType: 'import.requested', publishedAt: null, attempts: 0 }),
+    ]);
+  });
+
+  it('não grava o evento se a importação falhar (rollback dos dois)', async () => {
+    const id = crypto.randomUUID();
+    await repository.createWithEvent(
+      { id, storageKey: 'k', originalFilename: null, sizeBytes: 1 },
+      EVENT,
+    );
+    const before = await db.select().from(outboxEvents);
+
+    // Mesmo id de novo: viola a chave primária de imports.
+    await expect(
+      repository.createWithEvent(
+        { id, storageKey: 'k', originalFilename: null, sizeBytes: 1 },
+        EVENT,
+      ),
+    ).rejects.toThrow();
+
+    expect(await db.select().from(outboxEvents)).toHaveLength(before.length);
+  });
+
   it('pagina os erros por cursor, sem repetir nem pular, isolando por importação', async () => {
     const [target, other] = await Promise.all(
       ['a', 'b'].map((name) =>
-        repository.create({
-          id: crypto.randomUUID(),
-          storageKey: name,
-          originalFilename: null,
-          sizeBytes: 1,
-        }),
+        repository.createWithEvent(
+          {
+            id: crypto.randomUUID(),
+            storageKey: name,
+            originalFilename: null,
+            sizeBytes: 1,
+          },
+          EVENT,
+        ),
       ),
     );
     const errorRow = (importId: string, rowNumber: number) => ({
@@ -83,12 +126,15 @@ describe('DrizzleImportRepository com PostgreSQL real', () => {
   });
 
   it('última página exata não aponta para uma página vazia', async () => {
-    const created = await repository.create({
-      id: crypto.randomUUID(),
-      storageKey: 'c',
-      originalFilename: null,
-      sizeBytes: 1,
-    });
+    const created = await repository.createWithEvent(
+      {
+        id: crypto.randomUUID(),
+        storageKey: 'c',
+        originalFilename: null,
+        sizeBytes: 1,
+      },
+      EVENT,
+    );
     await db.insert(importErrors).values(
       [1, 2].map((rowNumber) => ({
         importId: created.id,

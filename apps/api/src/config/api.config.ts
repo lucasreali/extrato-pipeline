@@ -12,7 +12,12 @@ const apiConfigSchema = z.object({
     .number()
     .int()
     .positive()
-    .default(2 * GIBIBYTE),
+    .default(
+      2 * GIBIBYTE,
+    ) /** Polling do outbox: recupera eventos que não saíram na hora (broker fora, api reiniciada). */,
+  OUTBOX_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(1_000),
+  OUTBOX_BATCH_SIZE: z.coerce.number().int().positive().default(100),
+  OUTBOX_PUBLISH_TIMEOUT_MS: z.coerce.number().int().positive().default(5_000),
 });
 
 export type ApiConfig = z.infer<typeof apiConfigSchema>;
