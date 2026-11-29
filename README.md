@@ -52,12 +52,12 @@ O projeto foi feito para estudo e portfólio. Este README explica **como** o sis
 | Requisito                           | Onde está                                                                                                                                                                                                         |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Node.js + NestJS com microsserviços | `apps/api` (HTTP) e `apps/worker` (microsserviço RabbitMQ), dois processos independentes                                                                                                                          |
-| RabbitMQ e processamento assíncrono | Evento `import.requested`, ack manual, [filas de retry com atraso e DLQ](#retry-em-dois-níveis)                                                                                                                   |
+| RabbitMQ e processamento assíncrono | [Outbox transacional](#outbox-transacional), ack manual, [filas de retry com atraso e DLQ](#retry-em-dois-níveis), [comando de reprocessamento da DLQ](#reprocessar-a-dlq)                                        |
 | Grandes volumes com streaming       | Upload e leitura em stream com backpressure. [Benchmark](#benchmark): 5M de linhas (298 MB) com pico de 143 MB de RSS no worker, o mesmo patamar de 1M                                                            |
 | PostgreSQL e desempenho             | `COPY FROM STDIN` em lotes, [checkpoint transacional](#checkpoint-transacional), `GROUPING SETS`, `COPY TO STDOUT` em stream, paginação keyset e [índice escolhido por `EXPLAIN ANALYZE`](#otimização-de-queries) |
 | Integração de APIs                  | [Cliente da API PTAX](#cotação-ptax) com timeout, retry com backoff e jitter, validação de resposta e cache em três camadas                                                                                       |
 | Clean Code e arquitetura            | Domínio sem framework, portas e adapters, [decisões registradas](#decisões-técnicas)                                                                                                                              |
-| Testes                              | 149 testes unitários (Vitest) e testes de integração com Postgres e RabbitMQ reais (Testcontainers)                                                                                                               |
+| Testes                              | 159 testes unitários (Vitest) e testes de integração com Postgres e RabbitMQ reais (Testcontainers)                                                                                                               |
 | Git, Docker e CI                    | Commits pequenos e descritivos, Docker multi-stage, `docker compose up` sobe tudo, GitHub Actions a cada push                                                                                                     |
 
 ---
@@ -126,8 +126,10 @@ curl -T data/queda.csv -H 'Content-Type: text/csv' http://localhost:3000/imports
 # 3. A mensagem esgotou as tentativas e está na DLQ
 docker compose exec rabbitmq rabbitmqctl list_queues name messages
 
-# 4. Volta ao normal
+# 4. Volta ao normal e reprocessa o que ficou na DLQ (retoma do checkpoint)
 docker compose up -d worker
+pnpm replay:dlq --dry-run   # lista o que seria reprocessado
+pnpm replay:dlq
 ```
 
 > Se o cache de cotações no Postgres já tiver as datas do arquivo, o worker nem chama a API e a
@@ -137,18 +139,19 @@ docker compose up -d worker
 
 ### Comandos de desenvolvimento
 
-| Comando                 | O que faz                                                                                    |
-| ----------------------- | -------------------------------------------------------------------------------------------- |
-| `pnpm lint`             | Biome (lint e formatação), falhando também com warnings                                      |
-| `pnpm format`           | Aplica a formatação e as correções seguras do Biome                                          |
-| `pnpm typecheck`        | TypeScript strict em todos os pacotes e scripts                                              |
-| `pnpm test`             | Testes unitários (Vitest), sem Docker                                                        |
-| `pnpm test:integration` | Testes de integração com Postgres e RabbitMQ reais (precisa Docker)                          |
-| `pnpm build`            | Compila os pacotes na ordem das dependências (`tsc -b`)                                      |
-| `pnpm db:generate`      | Gera uma migração a partir do schema Drizzle                                                 |
-| `pnpm generate:csv`     | Gera CSV sintético (`--rows`, `--seed`, `--foreign-ratio`, `--invalid-ratio`)                |
-| `pnpm explain:report`   | Mede a consulta do relatório com `EXPLAIN ANALYZE` em 3 cenários de índice                   |
-| `pnpm benchmark`        | Importa arquivos pela stack e mede tempo, vazão e memória do worker ([detalhes](#benchmark)) |
+| Comando                 | O que faz                                                                                                     |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `pnpm lint`             | Biome (lint e formatação), falhando também com warnings                                                       |
+| `pnpm format`           | Aplica a formatação e as correções seguras do Biome                                                           |
+| `pnpm typecheck`        | TypeScript strict em todos os pacotes e scripts                                                               |
+| `pnpm test`             | Testes unitários (Vitest), sem Docker                                                                         |
+| `pnpm test:integration` | Testes de integração com Postgres e RabbitMQ reais (precisa Docker)                                           |
+| `pnpm build`            | Compila os pacotes na ordem das dependências (`tsc -b`)                                                       |
+| `pnpm db:generate`      | Gera uma migração a partir do schema Drizzle                                                                  |
+| `pnpm generate:csv`     | Gera CSV sintético (`--rows`, `--seed`, `--foreign-ratio`, `--invalid-ratio`)                                 |
+| `pnpm explain:report`   | Mede a consulta do relatório com `EXPLAIN ANALYZE` em 3 cenários de índice                                    |
+| `pnpm benchmark`        | Importa arquivos pela stack e mede tempo, vazão e memória do worker ([detalhes](#benchmark))                  |
+| `pnpm replay:dlq`       | Devolve mensagens da DLQ para a fila (`--dry-run`, `--limit`, `--import-id`) ([detalhes](#reprocessar-a-dlq)) |
 
 ---
 
@@ -160,6 +163,7 @@ flowchart LR
 
     subgraph api["apps/api (NestJS HTTP)"]
         upload["POST /imports<br/>upload em stream"]
+        relay["OutboxRelay<br/>publica eventos pendentes"]
         status["GET /imports/:id<br/>/errors, /report, /report.csv"]
     end
 
@@ -169,15 +173,16 @@ flowchart LR
     end
 
     disk[("Volume<br/>/data/uploads")]
-    pg[("PostgreSQL<br/>imports, transactions,<br/>import_errors, ptax_rates")]
+    pg[("PostgreSQL<br/>imports, transactions, outbox_events,<br/>import_errors, import_summary_lines, ptax_rates")]
     mq{{"RabbitMQ<br/>imports, retry, dlq"}}
     bcb["API PTAX<br/>Banco Central"]
 
     client -->|CSV| upload
     client --> status
     upload -->|grava em stream| disk
-    upload -->|registra pending| pg
-    upload -->|publica evento| mq
+    upload -->|"importação + evento<br/>(uma transação)"| pg
+    relay -->|lê pendentes| pg
+    relay -->|publica| mq
     status --> pg
     mq -->|entrega| consumer
     consumer --> pipeline
@@ -217,9 +222,10 @@ sequenceDiagram
 
     C->>A: POST /imports (text/csv, em stream)
     A->>D: pipeline(request, limite de bytes, arquivo)
-    A->>P: INSERT imports (status pending)
-    A->>Q: publica import.requested { importId, storageKey }
+    A->>P: BEGIN, INSERT imports (pending), INSERT outbox_events, COMMIT
     A-->>C: 202 Accepted { id, status: pending }
+    A->>Q: relay publica import.requested { importId, storageKey }
+    A->>P: outbox_events.published_at = now()
 
     Q->>W: entrega a mensagem (ack manual)
     W->>P: claim: status processing + token novo
@@ -233,7 +239,7 @@ sequenceDiagram
         end
         W->>P: BEGIN, COPY transactions, COPY import_errors, checkpoint, COMMIT
     end
-    W->>P: status completed
+    W->>P: BEGIN, status completed, INSERT import_summary_lines, COMMIT
     W->>Q: ack
 
     C->>A: GET /imports/:id
@@ -242,10 +248,11 @@ sequenceDiagram
 
 Pontos para notar:
 
-1. **Passos 1 a 5:** a api não lê o conteúdo do arquivo. Ela só conta bytes para aplicar o limite (2 GiB por padrão).
-2. **Passo 7:** o _claim_ é um `UPDATE ... WHERE status IN (...) RETURNING`, uma operação atômica. É ele que decide quem processa e de onde retomar.
+1. **Passos 1 a 3:** a api não lê o conteúdo do arquivo. Ela só conta bytes para aplicar o limite (2 GiB por padrão). A importação e o evento entram no banco na mesma transação ([outbox](#outbox-transacional)); a publicação no RabbitMQ acontece depois do `202`.
+2. **Passo 7 (claim):** o _claim_ é um `UPDATE ... WHERE status IN (...) RETURNING`, uma operação atômica. É ele que decide quem processa e de onde retomar.
 3. **Laço:** o `COPY` do lote, o `COPY` dos erros e o checkpoint são gravados **na mesma transação**. Veja [checkpoint transacional](#checkpoint-transacional).
-4. **Ack:** a mensagem só sai da fila no fim, depois que o resultado está gravado no banco.
+4. **Conclusão:** o status `completed` e o [resumo dos relatórios](#resumo-pré-calculado) são gravados na mesma transação.
+5. **Ack:** a mensagem só sai da fila no fim, depois que o resultado está gravado no banco.
 
 ---
 
@@ -300,12 +307,12 @@ for await (const row of rows) {
 stateDiagram-v2
     [*] --> pending: upload recebido
     pending --> processing: worker assume (claim)
-    pending --> failed: falha ao publicar o evento
     processing --> completed: arquivo processado
     processing --> retrying: falha transitória com tentativas restantes
     retrying --> processing: TTL da fila de retry expira
     processing --> processing: reentrega após queda do worker
     processing --> failed: falha permanente ou tentativas esgotadas
+    failed --> pending: reprocessamento da DLQ, mantendo o checkpoint
     completed --> [*]
     failed --> [*]
 ```
@@ -507,21 +514,91 @@ ao checkpoint. Na ordem inversa (ack antes de publicar), uma queda no meio **per
 Entre duplicar e perder, a escolha é duplicar. Se a própria republicação falhar, o worker faz
 `nack` com `requeue` e a mensagem volta para a fila.
 
+### Outbox transacional
+
+O problema que ele resolve: gravar a importação no banco e publicar o evento no RabbitMQ são duas
+operações em sistemas diferentes, sem transação que abranja os dois. Se o broker cair entre elas,
+a importação fica gravada e o evento nunca sai.
+
+```mermaid
+sequenceDiagram
+    participant A as api (upload)
+    participant P as PostgreSQL
+    participant R as OutboxRelay (na api)
+    participant Q as RabbitMQ
+
+    A->>P: BEGIN, INSERT imports, INSERT outbox_events, COMMIT
+    Note over A,P: os dois entram ou nenhum entra
+    A->>R: notify() (sem esperar)
+    R->>P: SELECT ... WHERE published_at IS NULL FOR UPDATE SKIP LOCKED
+    R->>Q: publica e espera a confirmação do broker
+    alt broker confirmou
+        R->>P: published_at = now()
+    else broker fora ou timeout (5 s)
+        R->>P: attempts + 1, last_error
+        Note over R: tenta de novo no próximo ciclo (polling a cada 1 s)
+    end
+```
+
+- **A garantia:** importação e evento são gravados na **mesma transação** ([`drizzle-import.repository.ts`](apps/api/src/imports/adapters/drizzle-import.repository.ts)). Ou os dois existem, ou nenhum.
+- **Quem publica:** o [`OutboxRelay`](apps/api/src/outbox/outbox.relay.ts), dentro da api, é acionado logo após cada upload (latência mínima) e também por polling, que recupera o que ficou para trás se o broker estava fora ou a api reiniciou.
+- **Várias réplicas da api:** `FOR UPDATE SKIP LOCKED` faz cada uma travar um lote diferente de eventos, sem esperar a outra e sem publicar o mesmo evento duas vezes. Há um teste de integração com dois relays concorrentes publicando 200 eventos.
+- **Confirmação do broker:** o evento só é marcado como publicado depois que o RabbitMQ confirma. Com o broker fora, o cliente guarda a mensagem em memória e a promise fica pendente, então há um timeout de 5 s.
+- **Consequência para o usuário:** com o RabbitMQ fora do ar, o upload **continua sendo aceito** (`202`) e a importação fica `pending` até o broker voltar. Testado na stack: broker parado, upload aceito, evento com tentativas e `last_error` registrados, e importação concluída quando o broker voltou.
+- **Entrega pelo menos uma vez:** se a api cair depois de publicar e antes de marcar `published_at`, o evento sai de novo. É inofensivo, porque o worker já trata duplicatas (claim e fencing).
+
+### Reprocessar a DLQ
+
+Quando a causa de uma falha transitória é resolvida (a API do Banco Central voltou, por exemplo), as
+mensagens paradas na DLQ podem ser devolvidas à fila:
+
+```bash
+pnpm replay:dlq --dry-run                # lista o que seria reprocessado, sem mudar nada
+pnpm replay:dlq                          # reprocessa tudo
+pnpm replay:dlq --import-id <uuid>       # só uma importação
+pnpm replay:dlq --limit 10
+```
+
+O comando ([`dead-letter-replayer.ts`](apps/worker/src/messaging/dead-letter-replayer.ts)) faz, para cada mensagem, nesta ordem:
+
+1. volta a importação de `failed` para `pending` **mantendo o checkpoint**, então ela retoma de onde parou;
+2. republica na fila principal, sem os headers de falha e com a contagem de retentativas zerada, e espera a confirmação do broker;
+3. só então tira a mensagem da DLQ (ack).
+
+Por que essa ordem:
+
+- **Se republicasse antes de voltar o status:** o worker poderia consumir a mensagem enquanto a importação ainda estava `failed`, ignorá-la como "já terminou", e o evento se perderia.
+- **Se cair no meio:** a importação fica `pending` e a mensagem continua na DLQ. Como `pending` também conta como "pronta", rodar o comando de novo resolve, ou seja, o comando é idempotente.
+
+Mensagens que não fazem sentido reprocessar são tratadas assim:
+
+| Situação da mensagem         | O que acontece                             |
+| ---------------------------- | ------------------------------------------ |
+| Importação já concluída      | Descartada da DLQ (o evento é obsoleto)    |
+| Importação não existe mais   | Descartada da DLQ                          |
+| Importação em andamento      | Mantida na DLQ                             |
+| Payload inválido             | Mantida na DLQ (precisa de análise humana) |
+| Fora do filtro `--import-id` | Mantida na DLQ                             |
+
+Na stack real, a importação que eu deixei falhar na demonstração de queda (4 tentativas, na DLQ)
+foi reprocessada e **concluiu na 5ª tentativa**. Há também um teste de integração do ciclo
+completo: falha, DLQ, API volta, reprocessamento e conclusão com as linhas certas, sem duplicata.
+
 ### O que acontece quando...
 
-| Cenário                                           | Comportamento                                                                                                  |
-| ------------------------------------------------- | -------------------------------------------------------------------------------------------------------------- |
-| A API do BC fica fora por segundos                | Nível 1 resolve: a importação nem percebe                                                                      |
-| A API do BC fica fora por minutos                 | Status `retrying`; retentativas em 5 s, 30 s e 2 min, retomando do checkpoint                                  |
-| A API do BC fica fora por horas                   | Esgota as tentativas: `failed`, com a mensagem na `imports.dlq` para reprocessar depois                        |
-| O worker morre no meio de um arquivo              | O lote em andamento sofre rollback; o RabbitMQ reentrega a mensagem; o novo claim retoma do checkpoint         |
-| O mesmo evento chega duas vezes                   | Se a importação já terminou, a cópia é ignorada; se está em andamento, o fencing impede gravação dupla         |
-| O RabbitMQ está fora quando a api recebe o upload | Publicação falha: a importação vira `failed` e a api responde `503` (ver [limitações](#limitações-conhecidas)) |
-| O RabbitMQ ainda não aceita conexões na subida    | O healthcheck `check_port_connectivity` segura api e worker até a porta AMQP estar pronta                      |
-| O Postgres cai durante o processamento            | Erro de conexão é transitório: a mensagem vai para a fila de retry                                             |
-| O arquivo tem linhas inválidas                    | Cada campo com problema vira um registro em `import_errors`; as linhas válidas são gravadas                    |
-| O arquivo é todo inválido                         | Os erros também contam para o tamanho do lote, então a memória continua limitada                               |
-| O upload passa do limite (2 GiB)                  | O stream é abortado, o arquivo parcial é apagado e a api responde `413`                                        |
+| Cenário                                           | Comportamento                                                                                                                |
+| ------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| A API do BC fica fora por segundos                | Nível 1 resolve: a importação nem percebe                                                                                    |
+| A API do BC fica fora por minutos                 | Status `retrying`; retentativas em 5 s, 30 s e 2 min, retomando do checkpoint                                                |
+| A API do BC fica fora por horas                   | Esgota as tentativas: `failed`, com a mensagem na `imports.dlq`; quando a API voltar, `pnpm replay:dlq` retoma do checkpoint |
+| O worker morre no meio de um arquivo              | O lote em andamento sofre rollback; o RabbitMQ reentrega a mensagem; o novo claim retoma do checkpoint                       |
+| O mesmo evento chega duas vezes                   | Se a importação já terminou, a cópia é ignorada; se está em andamento, o fencing impede gravação dupla                       |
+| O RabbitMQ está fora quando a api recebe o upload | Upload aceito (`202`); o evento fica no [outbox](#outbox-transacional) e é publicado quando o broker voltar                  |
+| O RabbitMQ ainda não aceita conexões na subida    | O healthcheck `check_port_connectivity` segura api e worker até a porta AMQP estar pronta                                    |
+| O Postgres cai durante o processamento            | Erro de conexão é transitório: a mensagem vai para a fila de retry                                                           |
+| O arquivo tem linhas inválidas                    | Cada campo com problema vira um registro em `import_errors`; as linhas válidas são gravadas                                  |
+| O arquivo é todo inválido                         | Os erros também contam para o tamanho do lote, então a memória continua limitada                                             |
+| O upload passa do limite (2 GiB)                  | O stream é abortado, o arquivo parcial é apagado e a api responde `413`                                                      |
 
 ---
 
@@ -529,23 +606,52 @@ Entre duplicar e perder, a escolha é duplicar. Se a própria republicação fal
 
 Depois que uma importação termina, dois relatórios ficam disponíveis. Antes disso a api responde
 `409`, porque os totais de uma importação em andamento ainda vão mudar e o relatório seria
-enganoso.
+enganoso. Os dois leem um resumo pré-calculado, e não as transações.
+
+### Resumo pré-calculado
+
+Uma importação concluída é imutável. Então, em vez de agregar milhões de transações a cada
+chamada, o worker agrega **uma vez**, ao concluir, e grava o resultado em `import_summary_lines`:
+uma linha por mês × categoria × moeda, cerca de 1.500 linhas por importação.
+
+- **Atomicidade:** o resumo é gravado **na mesma transação** que marca a importação como `completed`, protegida pelo token de fencing ([`drizzle-import-status.repository.ts`](apps/worker/src/imports/adapters/drizzle-import-status.repository.ts)). Por isso "concluída" e "resumo existe" nunca divergem.
+- **Por que créditos e débitos ficam separados:** eles são **somáveis** entre linhas. O total de créditos de um mês é a soma das linhas daquele mês, o que não daria para calcular guardando só o saldo.
+- **Categoria nula:** a chave única usa `NULLS NOT DISTINCT` (Postgres 15+), então categoria nula conta como "sem categoria" e não como valor desconhecido.
+- **Migração:** ela faz o backfill do resumo das importações concluídas antes dela existir.
+
+| Relatório da importação de 5M de linhas | Antes (agregando transações) | Depois (lendo o resumo) |
+| --------------------------------------- | ---------------------------: | ----------------------: |
+| `GET /imports/:id/report`               |                  3,3 a 5,7 s |               7 a 25 ms |
+| `GET /imports/:id/report.csv`           |                       ~0,8 s |                   25 ms |
+
+Os totais conferem com a versão anterior, centavo por centavo. O custo foi movido para o worker,
+que agrega uma vez no fim do processamento. A seção de [otimização de queries](#otimização-de-queries)
+mede essa agregação.
 
 ### Consolidado em JSON: uma passada com `GROUPING SETS`
 
 `GET /imports/:id/report` devolve os totais em reais (créditos, débitos e saldo) por mês, por
 categoria, por moeda e no geral. Em vez de quatro consultas, uma só calcula os quatro
-agrupamentos ([`report-queries.ts`](apps/api/src/imports/reports/adapters/report-queries.ts)):
+agrupamentos sobre o resumo ([`report-queries.ts`](apps/api/src/imports/reports/adapters/report-queries.ts)):
 
 ```sql
 SELECT GROUPING(month) AS without_month, GROUPING(category) AS without_category, ...,
-       count(*),
-       sum(amount_brl_cents) FILTER (WHERE amount_brl_cents > 0) AS credits,
-       sum(amount_brl_cents) FILTER (WHERE amount_brl_cents < 0) AS debits,
-       sum(amount_brl_cents) AS net
-FROM (SELECT date_trunc('month', occurred_on) AS month, category, currency, ...
-      FROM transactions WHERE import_id = $1) t
+       sum(transactions), sum(credits_brl_cents) AS credits, sum(debits_brl_cents) AS debits
+FROM import_summary_lines
+WHERE import_id = $1
 GROUP BY GROUPING SETS ((month), (category), (currency), ())
+```
+
+A agregação feita pelo worker, sobre as transações, usa `FILTER` para separar créditos e débitos
+numa passada só:
+
+```sql
+SELECT date_trunc('month', occurred_on)::date AS month, category, currency, count(*),
+       sum(amount_brl_cents) FILTER (WHERE amount_brl_cents > 0) AS credits_brl_cents,
+       sum(amount_brl_cents) FILTER (WHERE amount_brl_cents < 0) AS debits_brl_cents,
+       sum(amount_cents) AS net_original_cents
+FROM transactions WHERE import_id = $1
+GROUP BY 1, 2, 3
 ```
 
 - **`GROUPING SETS`:** o Postgres lê as linhas **uma vez** e mantém uma tabela hash por agrupamento. No plano isso aparece como `MixedAggregate`. O conjunto vazio `()` é o total geral.
@@ -573,45 +679,71 @@ flowchart LR
 
 ## Otimização de queries
 
-A pergunta: **qual índice a tabela `transactions` precisa para o relatório?** A resposta veio
-da medição, e não foi o índice mais completo.
+A pergunta: **qual índice a tabela `transactions` precisa?** Toda consulta pesada nela filtra por
+`import_id`. Medi três vezes, com a tabela crescendo, e cada rodada ensinou algo diferente.
 
 ### Método
 
-[`scripts/explain-report.mts`](scripts/explain-report.mts) (`pnpm explain:report`) mede a consulta exata do relatório JSON, importada do
-mesmo módulo que a api usa:
+[`scripts/explain-report.mts`](scripts/explain-report.mts) (`pnpm explain:report`) mede a consulta real, importada do mesmo módulo que
+o código usa. Hoje é a agregação do resumo, que o worker roda ao concluir uma importação.
 
 - **Isolamento:** cada cenário roda numa transação terminada em `ROLLBACK`. O índice em teste existe só durante a medição.
 - **Preparação:** antes de medir, `VACUUM (ANALYZE)` atualiza as estatísticas do planner e o mapa de visibilidade, que o index-only scan precisa.
 - **Repetição:** uma execução de aquecimento e depois 5 com `EXPLAIN (ANALYZE, BUFFERS)`. O tempo reportado é a mediana.
-- **Métrica principal: buffers.** As medições foram feitas com a máquina sob carga variável (load average entre 20 e 40, de outros processos), então os tempos oscilam bastante. O número de páginas (blocos de 8 KB) que o Postgres precisou ler não depende disso.
+- **Parâmetros do planner:** `--set random_page_cost=1.1` aplica um ajuste só na sessão da medição.
+- **Métrica principal: páginas lidas.** A máquina estava sob carga de outros processos (load average entre 20 e 40), então os tempos oscilam. O número de páginas de 8 KB que o Postgres leu não depende disso.
 
-Os planos completos estão em [`docs/explain/`](docs/explain/).
+Os cenários comparados são: sem índice, B-tree `(import_id)` e um índice de cobertura
+`(import_id, occurred_on) INCLUDE (category, currency, amount_cents, amount_brl_cents)`, que
+permite responder só pelo índice (index-only scan).
 
-### Resultado: relatório de uma importação de 1M de linhas
+### Rodada 1: 7M e 13M de linhas, consulta de 1M
 
-| Cenário                                                      | Leitura          | Páginas lidas (7M de linhas na tabela) | Páginas lidas (13M) | Tempo (13M) | Tamanho do índice (13M) |
-| ------------------------------------------------------------ | ---------------- | -------------------------------------: | ------------------: | ----------: | ----------------------: |
-| Sem índice                                                   | Seq Scan         |                                119.533 |             221.672 |    2.101 ms |                       — |
-| B-tree `(import_id)`                                         | Bitmap Heap Scan |                                 17.882 |              17.882 |      523 ms |                   87 MB |
-| Cobertura `(import_id, occurred_on) INCLUDE (category, ...)` | Index Only Scan  |                                 10.097 |              10.097 |      731 ms |                  885 MB |
+Primeira versão, quando o relatório agregava as transações a cada chamada (planos no commit
+[`38c3126`](https://github.com/lucasreali/extrato-pipeline/tree/38c3126/docs/explain)):
 
-Como ler a tabela:
+| Cenário    | Leitura          | Páginas (7M na tabela) | Páginas (13M) | Tamanho do índice (13M) |
+| ---------- | ---------------- | ---------------------: | ------------: | ----------------------: |
+| Sem índice | Seq Scan         |                119.533 |       221.672 |                       — |
+| B-tree     | Bitmap Heap Scan |                 17.882 |        17.882 |                   87 MB |
+| Cobertura  | Index Only Scan  |                 10.097 |        10.097 |                  885 MB |
 
-- **Sem índice, o custo cresce com o total de linhas de todas as importações.** Com 13M de linhas, o Postgres leu a tabela inteira e descartou 12 milhões (`Rows Removed by Filter: 12010009`) para ficar com o 1M que interessa. Com o dobro de importações, o relatório leva o dobro do tempo.
-- **Com o B-tree, o custo só depende do tamanho da importação consultada.** As 17.882 páginas ficaram iguais nos dois tamanhos de tabela. O `COPY` grava as linhas de uma importação em sequência, então elas ficam fisicamente juntas: o bitmap scan lê ~17 mil páginas contíguas.
-- **O índice de cobertura lê menos páginas (index-only, `Heap Fetches: 0`), mas não compensa.** Ele ocupa **885 MB**, dez vezes o B-tree e quase o tamanho dos dados. No tempo de leitura ganha pouco e, sob carga, chegou a ser mais lento que o B-tree.
+- **Sem índice:** o custo cresce com **todas** as importações. Com 13M de linhas, o Postgres leu a tabela inteira e descartou 12 milhões (`Rows Removed by Filter`).
+- **Com o B-tree:** o custo só depende da importação consultada. O `COPY` grava cada importação em páginas contíguas, e o bitmap scan lê ~17 mil delas.
+- **Cobertura:** lê menos páginas, mas ocupa 10 vezes mais espaço que o B-tree e quase não ganha tempo. Depois de achar as linhas, o custo que domina é agregar 1M delas.
 
-Onde o tempo é gasto, no plano com 7M de linhas:
+### Rodada 2: 41M de linhas, e o planner deixou de usar o índice
 
-| Cenário              | Encontrar as linhas | Agregar (`MixedAggregate`) |    Total |
-| -------------------- | ------------------: | -------------------------: | -------: |
-| Sem índice           |              656 ms |                    ~410 ms | 1.066 ms |
-| B-tree `(import_id)` |              359 ms |                    ~460 ms |   822 ms |
-| Cobertura            |              295 ms |                    ~520 ms |   818 ms |
+Com a tabela em 41M de linhas, a mesma consulta para a mesma importação de 1M **ignorou o
+B-tree** e leu a tabela inteira ([planos](docs/explain/importacao-1m/)). Forçando o índice
+(`enable_seqscan = off`) para entender:
 
-Depois que o índice resolve o "encontrar as linhas", o custo dominante passa a ser **agregar 1M
-de linhas**, e nenhum índice reduz isso. Melhorar a leitura além do B-tree tem retorno pequeno.
+| Plano                        | Custo estimado pelo planner | Páginas lidas |    Tempo |
+| ---------------------------- | --------------------------: | ------------: | -------: |
+| Escolha do planner: Seq Scan |                     983.923 |       699.192 | 7.165 ms |
+| Índice forçado: Bitmap Scan  |                   1.019.210 |        17.969 |   384 ms |
+
+O planner estimou o caminho pelo índice como 4% mais caro quando ele era **18 vezes mais rápido**. Dois motivos:
+
+- **Linhas supostamente espalhadas:** o modelo de custo supõe que as linhas encontradas estão espalhadas pela tabela. Os UUIDs aleatórios dão `correlation` de 0,19 entre o valor e a posição física, e o planner não enxerga que o `COPY` gravou cada importação em sequência.
+- **`random_page_cost` padrão de 4:** esse valor diz ao planner que uma leitura aleatória custa 4 vezes uma sequencial. Faz sentido em disco magnético, não em SSD.
+
+Com **`random_page_cost = 1.1`**, o valor usual para SSD, o planner passou a escolher o índice
+sozinho ([planos](docs/explain/importacao-1m-ssd/)):
+
+| Importação medida   | Cenário    | `random_page_cost` 4 (padrão) | `random_page_cost` 1.1                   |
+| ------------------- | ---------- | ----------------------------- | ---------------------------------------- |
+| 1M (2,4% da tabela) | Sem índice | Seq Scan, 699 mil páginas     | Seq Scan, 699 mil páginas, 2,1 s         |
+| 1M                  | B-tree     | **Seq Scan**, 699 mil páginas | **Index Scan, 18,7 mil páginas, 298 ms** |
+| 1M                  | Cobertura  | Index Only, 12,1 mil páginas  | Index Only, 12,3 mil páginas, 358 ms     |
+| 5M (12% da tabela)  | B-tree     | Seq Scan, 699 mil páginas     | Seq Scan, 699 mil páginas, 2,7 s         |
+| 5M                  | Cobertura  | Index Only, 49,8 mil páginas  | Index Only, 49,7 mil páginas, 467 ms     |
+
+O compose agora sobe o Postgres com `random_page_cost=1.1`.
+
+Para uma importação de 5M, que é 12% da tabela, o planner ainda prefere ler tudo. Quando a
+consulta precisa de uma fração grande da tabela, ler em sequência compete com ir pelo índice.
+Só o índice de cobertura acelera esse caso, e ele já ocupa **2,8 GB** com 41M de linhas.
 
 ### O custo do outro lado: índice encarece a escrita
 
@@ -627,15 +759,13 @@ arquivo de 1M de linhas, alternando os cenários em duas rodadas:
 ### Decisão
 
 Fica **só o B-tree `(import_id)`**
-([migração `0003`](packages/database/drizzle/0003_transactions_import_id_idx.sql)):
+([migração `0003`](packages/database/drizzle/0003_transactions_import_id_idx.sql)), com
+`random_page_cost=1.1`:
 
-- **Escala:** o relatório passa a escalar com o tamanho da importação, e não com o da tabela.
-- **Escrita:** custa ~1% no `COPY`, contra ~25% do índice de cobertura.
-- **Delete em cascata:** também atende o `ON DELETE CASCADE` de `imports`. Sem índice na chave estrangeira, apagar uma importação varreria a tabela inteira.
-
-Se o relatório precisasse ser mais rápido, o próximo passo não seria outro índice, e sim **não
-recalcular**: uma importação concluída é imutável, então o resumo pode ser calculado uma vez, no fim
-do processamento, e guardado. Veja [limitações](#limitações-conhecidas).
+- **Frequência da consulta:** a agregação pesada roda **uma vez por importação**, no fim do processamento, porque o relatório lê o [resumo pré-calculado](#resumo-pré-calculado). Numa importação de 5M, que leva ~2 minutos, os 2,7 s do pior caso são ~2% do total.
+- **O que o de cobertura custaria:** ~25% em **toda** ingestão e 2,8 GB de disco, para acelerar algo que roda uma vez.
+- **Escala:** com o B-tree, consultas por importação escalam com o tamanho dela, e não com o da tabela.
+- **Delete em cascata:** o índice também atende o `ON DELETE CASCADE` de `imports`. Sem ele, apagar uma importação varreria a tabela inteira.
 
 ---
 
@@ -746,6 +876,7 @@ pnpm benchmark --from docs/benchmark/results.json
 erDiagram
     imports ||--o{ transactions : "tem"
     imports ||--o{ import_errors : "tem"
+    imports ||--o{ import_summary_lines : "resumo"
     transactions }o--o| ptax_rates : "convertida por (moeda, data)"
 
     imports {
@@ -796,6 +927,27 @@ erDiagram
         numeric buy_rate
         numeric sell_rate
     }
+
+    import_summary_lines {
+        uuid import_id FK
+        date month
+        varchar category "nula = sem categoria"
+        char currency
+        int transactions
+        bigint credits_brl_cents
+        bigint debits_brl_cents
+        bigint net_original_cents
+    }
+
+    outbox_events {
+        bigint id PK
+        varchar event_type
+        jsonb payload
+        timestamptz created_at
+        timestamptz published_at "nulo = pendente"
+        int attempts
+        text last_error
+    }
 ```
 
 Escolhas de modelagem:
@@ -842,7 +994,6 @@ curl -T extrato.csv -H 'Content-Type: text/csv' 'http://localhost:3000/imports?f
 | `400`  | Arquivo vazio                                             |
 | `413`  | Arquivo acima de `MAX_UPLOAD_BYTES` (2 GiB por padrão)    |
 | `415`  | `Content-Type` diferente de `text/csv`                    |
-| `503`  | Não foi possível enfileirar (RabbitMQ indisponível)       |
 
 ### `GET /health`
 
@@ -991,7 +1142,7 @@ flowchart TD
 flowchart TB
     e2e["Integração com RabbitMQ + Postgres reais<br/>worker Nest de verdade, API PTAX simulada por HTTP local<br/>retry, DLQ, retomada sem duplicar"]
     int["Integração com Postgres real<br/>COPY, checkpoint, import_errors, cache PTAX, paginação, relatórios"]
-    unit["Unitários (149)<br/>domínio, processador, consumer, cliente HTTP, retry, cache, relatórios"]
+    unit["Unitários (159)<br/>domínio, processador, consumer, cliente HTTP, retry, cache, relatórios"]
     e2e --- int --- unit
 ```
 
@@ -1060,6 +1211,10 @@ Cada decisão com as alternativas consideradas e o motivo da escolha.
 | `GROUPING SETS` para o relatório                              | quatro consultas, agregação em JavaScript                        | Uma leitura da tabela para os quatro agrupamentos; nenhum dado sai do banco além do resultado                                                |
 | CSV via `COPY ... TO STDOUT`                                  | montar o CSV na api, biblioteca de CSV                           | O Postgres gera o CSV corretamente escapado e os bytes passam em stream, sem ocupar memória na api                                           |
 | Lote padrão de 10.000 linhas                                  | 1.000, 50.000                                                    | Medido: +34 MB de memória contra +16 MB (1.000) e +76 MB (50.000); vazão intermediária e retentativa refazendo no máximo 10.000 linhas       |
+| Outbox transacional                                           | publicar direto após o INSERT, two-phase commit                  | Garante que importação e evento existem juntos usando só a transação do Postgres; com o broker fora, o upload segue aceito                   |
+| Relay dentro da api, com `SKIP LOCKED`                        | processo separado, CDC (Debezium)                                | Simples e suficiente para o volume (um evento por upload); várias réplicas não publicam o mesmo evento                                       |
+| Resumo pré-calculado na conclusão                             | agregar a cada chamada, view materializada                       | Importação concluída é imutável; calculado uma vez, na mesma transação do `completed`. Relatório de 5M: 3,3–5,7 s para 7–25 ms               |
+| `random_page_cost = 1.1`                                      | padrão 4, forçar índice no código                                | Valor usual para SSD; com o padrão, o planner ignorava o índice e lia 41M de linhas                                                          |
 | Relatório só de importação concluída (`409`)                  | relatório parcial                                                | Totais de uma importação em andamento ainda vão mudar; um número parcial seria enganoso                                                      |
 
 ---
@@ -1229,11 +1384,41 @@ kernel o matou por OOM: o V8 continuava achando que tinha 2,2 GB.
 </details>
 
 <details>
+<summary><b>Como você garante que o evento não se perde entre gravar no banco e publicar na fila?</b></summary>
+
+Com um outbox transacional. A importação e o evento são gravados na mesma transação do Postgres.
+Um relay publica os eventos pendentes e só os marca como publicados depois da confirmação do broker.
+Se o RabbitMQ estiver fora, o upload continua sendo aceito e o evento sai quando ele voltar. Com
+várias réplicas da api, `FOR UPDATE SKIP LOCKED` evita que duas publiquem o mesmo evento. Se a api
+cair entre publicar e marcar, o evento sai de novo, e o worker já trata duplicatas.
+</details>
+
+<details>
+<summary><b>Por que o planner não usava o índice, se ele era 18 vezes mais rápido?</b></summary>
+
+O planner decide por custo estimado, não por tempo real. Ele supõe que as linhas encontradas pelo
+índice estão espalhadas pela tabela, porque a `correlation` dos UUIDs aleatórios é baixa, e com o
+`random_page_cost` padrão (4, pensado para disco magnético) cada leitura fora de ordem fica cara.
+Na prática, o `COPY` grava cada importação em páginas contíguas. Confirmei forçando o índice com
+`enable_seqscan = off`: 18 mil páginas contra 699 mil. Ajustei `random_page_cost` para 1.1, o
+valor usual em SSD, e o planner passou a escolher o índice sozinho.
+</details>
+
+<details>
+<summary><b>Como você reprocessa mensagens da DLQ sem perder nem duplicar?</b></summary>
+
+`pnpm replay:dlq`. Para cada mensagem: primeiro volto a importação para `pending` mantendo o
+checkpoint, depois republico na fila principal esperando a confirmação do broker, e só então tiro
+a mensagem da DLQ. Se republicasse antes, o worker poderia ver a importação ainda `failed` e
+descartar o evento. Se o comando cair no meio, `pending` também conta como pronto, então rodar de
+novo resolve. O worker retoma do checkpoint, sem duplicar linhas.
+</details>
+
+<details>
 <summary><b>O que você faria diferente em produção?</b></summary>
 
-Veja [limitações conhecidas](#limitações-conhecidas): outbox transacional na api, S3 no lugar do
-volume, ferramenta de reprocessamento da DLQ, métricas e tracing, e migrações em etapas
-(expand/contract) para não travar tabelas grandes.
+Veja [limitações conhecidas](#limitações-conhecidas): S3 no lugar do volume, métricas e tracing,
+limpeza do outbox e migrações em etapas (expand/contract) para não travar tabelas grandes.
 </details>
 
 ---
@@ -1242,13 +1427,6 @@ volume, ferramenta de reprocessamento da DLQ, métricas e tracing, e migrações
 
 Coisas que eu sei que existem e como resolveria:
 
-- **Janela entre gravar e publicar na api.** Se o RabbitMQ cair entre o `INSERT` da importação e
-  a publicação do evento, a importação é marcada `failed` e a api responde `503`. A solução
-  completa é um **outbox transacional**: gravar o evento numa tabela na mesma transação e ter um
-  processo que o publica.
-- **Reprocessar a DLQ é manual.** Hoje a mensagem fica parada em `imports.dlq` para análise. O
-  próximo passo é um comando que mova as mensagens de volta para a fila principal e volte a
-  importação para `pending`.
 - **Volume local em vez de object storage.** Funciona com vários workers numa mesma máquina. Em
   vários hosts, trocar `FileStorage` e `ImportFileReader` por S3 (as portas já existem para isso).
 - **Leitura e gravação não se sobrepõem.** O worker espera o `COPY` de um lote terminar antes de
@@ -1264,9 +1442,11 @@ Coisas que eu sei que existem e como resolveria:
   faria em etapas (expand/contract): coluna nula, backfill em lotes e só depois `NOT NULL`.
 - **Observabilidade.** Só há logs. Faltam métricas (linhas/s, latência da PTAX, profundidade das
   filas) e tracing entre api e worker.
-- **O relatório é recalculado a cada chamada.** Para 5M de linhas, o JSON leva ~2 s. Como uma
-  importação concluída é imutável, o resumo poderia ser calculado uma vez no fim do processamento e
-  guardado numa tabela, deixando a consulta instantânea.
+- **Outbox sem limpeza.** Eventos publicados ficam em `outbox_events` como histórico. Com volume
+  real, uma rotina apagaria os publicados há mais de alguns dias (o índice parcial já mantém a
+  consulta do relay rápida, independente do tamanho da tabela).
+- **Reprocessar a DLQ é um comando manual.** É de propósito, porque a causa da falha precisa ser
+  resolvida antes. Um alerta sobre o tamanho da DLQ faria sentido junto com a observabilidade.
 - **Índice criado sem `CONCURRENTLY`.** A migração `0003` trava a escrita em `transactions` enquanto
   cria o índice, o que numa tabela de milhões de linhas leva dezenas de segundos. Em produção usaria
   `CREATE INDEX CONCURRENTLY`, que não bloqueia, mas não pode rodar dentro da transação da migração.
@@ -1288,22 +1468,25 @@ Coisas que eu sei que existem e como resolveria:
 
 ## Glossário
 
-| Termo                    | Significado                                                                             |
-| ------------------------ | --------------------------------------------------------------------------------------- |
-| **PTAX**                 | Taxa de câmbio de referência do Banco Central, publicada por dia útil                   |
-| **Stream**               | Processar dados em pedaços conforme chegam, em vez de carregar tudo antes               |
-| **Backpressure**         | Mecanismo pelo qual a etapa lenta faz a rápida esperar, limitando a memória             |
-| **COPY**                 | Comando do PostgreSQL para carga em massa a partir de um fluxo de dados                 |
-| **Ack / Nack**           | Confirmação (ou recusa) de que uma mensagem foi tratada; sem ack, o RabbitMQ reentrega  |
-| **At-least-once**        | Garantia de entrega em que uma mensagem pode chegar mais de uma vez, mas nunca se perde |
-| **Idempotência**         | Processar a mesma coisa duas vezes tem o mesmo efeito que processar uma                 |
-| **DLQ**                  | _Dead letter queue_: fila para mensagens que não puderam ser processadas                |
-| **TTL**                  | _Time to live_: tempo após o qual uma mensagem expira                                   |
-| **Dead-letter exchange** | Para onde o RabbitMQ manda uma mensagem expirada ou rejeitada                           |
-| **Publisher confirm**    | Confirmação do broker de que uma mensagem publicada foi aceita                          |
-| **Backoff exponencial**  | Esperar cada vez mais entre tentativas (500 ms, 1 s, 2 s...)                            |
-| **Jitter**               | Aleatoriedade na espera para que clientes não tentem todos ao mesmo tempo               |
-| **Checkpoint**           | Marca do último ponto confirmado, de onde uma retentativa recomeça                      |
-| **Fencing token**        | Identificador que impede um processo antigo de escrever depois que outro assumiu        |
-| **Keyset pagination**    | Paginação por "depois do último id visto", em vez de pular N linhas                     |
-| **Testcontainers**       | Biblioteca que sobe containers reais (Postgres, RabbitMQ) durante os testes             |
+| Termo                    | Significado                                                                                               |
+| ------------------------ | --------------------------------------------------------------------------------------------------------- |
+| **PTAX**                 | Taxa de câmbio de referência do Banco Central, publicada por dia útil                                     |
+| **Stream**               | Processar dados em pedaços conforme chegam, em vez de carregar tudo antes                                 |
+| **Backpressure**         | Mecanismo pelo qual a etapa lenta faz a rápida esperar, limitando a memória                               |
+| **COPY**                 | Comando do PostgreSQL para carga em massa a partir de um fluxo de dados                                   |
+| **Ack / Nack**           | Confirmação (ou recusa) de que uma mensagem foi tratada; sem ack, o RabbitMQ reentrega                    |
+| **At-least-once**        | Garantia de entrega em que uma mensagem pode chegar mais de uma vez, mas nunca se perde                   |
+| **Idempotência**         | Processar a mesma coisa duas vezes tem o mesmo efeito que processar uma                                   |
+| **DLQ**                  | _Dead letter queue_: fila para mensagens que não puderam ser processadas                                  |
+| **TTL**                  | _Time to live_: tempo após o qual uma mensagem expira                                                     |
+| **Dead-letter exchange** | Para onde o RabbitMQ manda uma mensagem expirada ou rejeitada                                             |
+| **Publisher confirm**    | Confirmação do broker de que uma mensagem publicada foi aceita                                            |
+| **Backoff exponencial**  | Esperar cada vez mais entre tentativas (500 ms, 1 s, 2 s...)                                              |
+| **Jitter**               | Aleatoriedade na espera para que clientes não tentem todos ao mesmo tempo                                 |
+| **Checkpoint**           | Marca do último ponto confirmado, de onde uma retentativa recomeça                                        |
+| **Fencing token**        | Identificador que impede um processo antigo de escrever depois que outro assumiu                          |
+| **Keyset pagination**    | Paginação por "depois do último id visto", em vez de pular N linhas                                       |
+| **Testcontainers**       | Biblioteca que sobe containers reais (Postgres, RabbitMQ) durante os testes                               |
+| **Outbox transacional**  | Gravar o evento numa tabela na mesma transação da mudança de estado, e publicá-lo depois                  |
+| **SKIP LOCKED**          | Cláusula do `SELECT ... FOR UPDATE` que pula linhas travadas por outra transação, em vez de esperar       |
+| **random_page_cost**     | Custo que o planner do Postgres atribui a ler uma página fora de ordem, relativo a uma leitura sequencial |
